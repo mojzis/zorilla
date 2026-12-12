@@ -256,7 +256,7 @@ Add zorilla to your project's `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/mojzis/zorilla
-    rev: v0.2.7
+    rev: v0.2.8
     hooks:
       - id: zorilla
 ```

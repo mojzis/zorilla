@@ -22,7 +22,7 @@ As a pre-commit hook:
 ```yaml
 repos:
   - repo: https://github.com/mojzis/zorilla
-    rev: v0.2.6
+    rev: v0.2.8
     hooks:
       - id: zorilla
 ```
