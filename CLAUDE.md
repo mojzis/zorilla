@@ -95,3 +95,11 @@ GitHub Pages on push to `main` (`.github/workflows/docs.yml`), along with
   `make docs` and the workflow.
 - Adding a page means adding it to `docs/src/SUMMARY.md`; the `llms.txt`
   generator reads that file. A new rule page needs a line there too.
+
+## Release notes
+
+A change a user would notice adds one file to `release-notes/` in the same PR
+(`YYYY-MM-DD-short-slug.md`, frontmatter `kind: added|changed|fixed|removed`, one or two
+plain sentences). Run `uvx --from git+https://github.com/mojzis/relnotes relnotes guide` before writing one: it has the wording rules.
+Dependency bumps, CI, refactors and tests get no note. `uvx --from git+https://github.com/mojzis/relnotes relnotes check` validates them.
+The release workflow turns them into the GitHub release, and the aesop site shows them.
