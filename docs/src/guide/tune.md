@@ -15,8 +15,8 @@ is your reason and is ignored by the parser, so always write one.
 - `# zorilla: ignore-file -- <reason>` drops everything in the file, from
   anywhere in it. `# zorilla: ignore-file[ZR005]` narrows it to the listed codes.
 - Codes are case-insensitive. An unrecognised directive is an ordinary comment,
-  so check it against `zorilla list-rules`. The parser locks onto the first `#`
-  on a line, so `# zorilla: ignore` inside a docstring is read as a directive.
+  so check it against `zorilla list-rules`. Only real comments count:
+  `# zorilla: ignore` inside a string or docstring is not a directive.
 
 **Scope.** `include` and `exclude` decide which files are read at all. Both
 *replace* the defaults rather than extending them, so list every pattern you

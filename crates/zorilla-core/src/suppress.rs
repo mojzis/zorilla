@@ -36,15 +36,12 @@
 //! constructor: the strict per-line half of the parse is a private step
 //! inside it, so no caller can reach for the un-widened view by mistake.
 //!
-//! ## Known limitation: `#` inside string literals
+//! ## Directives live in comments, not in strings
 //!
-//! The parser scans each source line for the first `#` character without
-//! reasoning about Python string literals. A literal like
-//! `"# zorilla: ignore"` inside a docstring or assignment will therefore
-//! be misread as a real suppression directive. This is a v0.1 edge case;
-//! a future revision can swap in a tree-sitter walk over `comment` nodes
-//! to fix it. The same caveat applies to `#` inside f-strings and
-//! triple-quoted strings.
+//! Directives are read from tree-sitter `comment` nodes, never from raw
+//! line text. A `#` inside a string literal (`"/x.css#y"`) therefore does
+//! not hide the directive after it, and `# zorilla: ignore` written inside
+//! a docstring or other string is not a directive (zorilla issue #63).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -138,43 +135,62 @@ impl Suppressions {
         Self::default()
     }
 
-    /// Parse every `# zorilla:` directive in `source`, strictly per line.
+    /// Parse every `# zorilla:` directive in the file, strictly per line.
     ///
-    /// Iterates `source.lines()` once, locates the first `#` per line, and
-    /// classifies the comment. Unknown directives (e.g. typos) are
-    /// silently ignored — they're treated like any other comment.
+    /// Reads the text of each tree-sitter `comment` node, so a `#` inside
+    /// a string literal neither starts a comment nor hides the real one
+    /// after it (zorilla issue #63). A comment runs to end of line, so
+    /// two directives on one line are one comment and only the first
+    /// counts. Unknown directives (e.g. typos) are silently ignored —
+    /// they're treated like any other comment.
     ///
     /// This is the per-line half of [`Self::from_tree`], which also widens
-    /// each directive to the bracketed statement it sits in. Kept
-    /// crate-private on purpose: a caller that reached for this name would
-    /// silently reintroduce the formatter hazard the widening exists for.
-    #[must_use]
-    pub(crate) fn from_source(source: &str) -> Self {
+    /// each directive to the bracketed statement it sits in. Kept private
+    /// on purpose: a caller that reached for this name would silently
+    /// reintroduce the formatter hazard the widening exists for.
+    fn from_comments(tree: &Tree, source: &str) -> Self {
         let mut out = Self::default();
-        for (idx, raw_line) in source.lines().enumerate() {
-            let line_no = idx + 1;
-            let Some(hash_at) = raw_line.find('#') else {
-                continue;
-            };
-            // Comment text after the `#`. We trim leading whitespace so
-            // `#zorilla:`, `# zorilla:`, and `#   zorilla:` all match.
-            let after_hash = raw_line[hash_at + 1..].trim_start();
-            let Some(rest) = after_hash.strip_prefix("zorilla:") else {
-                continue;
-            };
-            let directive = rest.trim();
-            match parse_directive(directive) {
-                Some(ParsedDirective::Line(suppression)) => {
-                    merge_into(&mut out.per_line, line_no, suppression);
-                }
-                Some(ParsedDirective::File(file_level)) => {
-                    let existing = std::mem::take(&mut out.file_level);
-                    out.file_level = existing.merge(file_level);
-                }
-                None => {}
-            }
+        // Most files carry no directive at all; skip the tree walk.
+        if !source.contains("zorilla:") {
+            return out;
         }
+        let _ = walk_descendants_pruned::<()>(
+            tree.root_node(),
+            |child| child.kind() != "string",
+            |node: Node<'_>| {
+                if node.kind() == "comment" {
+                    let line_no = node.start_position().row + 1;
+                    if let Some(text) = source.get(node.byte_range()) {
+                        out.add_comment(line_no, text);
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        );
         out
+    }
+
+    /// Classify one comment's text (starting at its `#`) found on
+    /// `line_no` and record the directive it carries, if any.
+    fn add_comment(&mut self, line_no: usize, comment: &str) {
+        // We trim leading whitespace so `#zorilla:`, `# zorilla:`, and
+        // `#   zorilla:` all match.
+        let Some(body) = comment.strip_prefix('#') else {
+            return;
+        };
+        let Some(rest) = body.trim_start().strip_prefix("zorilla:") else {
+            return;
+        };
+        match parse_directive(rest.trim()) {
+            Some(ParsedDirective::Line(suppression)) => {
+                merge_into(&mut self.per_line, line_no, suppression);
+            }
+            Some(ParsedDirective::File(file_level)) => {
+                let existing = std::mem::take(&mut self.file_level);
+                self.file_level = existing.merge(file_level);
+            }
+            None => {}
+        }
     }
 
     /// Parse every directive in `source` and widen each line directive to
@@ -188,7 +204,7 @@ impl Suppressions {
     /// everything).
     #[must_use]
     pub fn from_tree(tree: &Tree, source: &str) -> Self {
-        let mut out = Self::from_source(source);
+        let mut out = Self::from_comments(tree, source);
         // Most files carry no line directive at all; do not pay for a
         // token walk to widen nothing.
         if out.per_line.is_empty() {
@@ -387,11 +403,10 @@ fn merge_spans(spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// Insert `incoming` at `line`, merging with any existing entry via
 /// [`LineSuppression::merge`].
 ///
-/// In practice a single `Suppressions::from_source` pass never produces
-/// two entries for the same line: Python's `#` runs to end-of-line and
-/// the parser locks onto the first `#` per source line, so the second
-/// directive in `# zorilla: ignore[ZR001]  # zorilla: ignore` is consumed
-/// inside the bracket scan. The merge branch therefore only fires when
+/// In practice the per-line parse never produces two entries for the
+/// same line: Python's `#` runs to end-of-line, so
+/// `# zorilla: ignore[ZR001]  # zorilla: ignore` is one comment and the
+/// second directive is consumed inside the bracket scan. The merge branch therefore only fires when
 /// callers stitch together two `Suppressions` from independent parses,
 /// which the unit tests do explicitly to lock in the merge semantics.
 /// See `first_hash_wins_when_two_directives_share_a_line` and
@@ -416,6 +431,14 @@ fn merge_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Suppressions {
+        /// The strict per-line parse alone, without statement widening.
+        fn from_source(source: &str) -> Self {
+            let tree = crate::parse::parse(source).expect("test source should parse");
+            Self::from_comments(&tree, source)
+        }
+    }
 
     #[test]
     fn empty_suppresses_nothing() {
@@ -509,9 +532,8 @@ mod tests {
 
     #[test]
     fn first_hash_wins_when_two_directives_share_a_line() {
-        // Pins the documented parser limitation: `from_source` locks onto
-        // the FIRST `#` on each line and treats everything after it as one
-        // comment. So `# zorilla: ignore[ZR001]  # zorilla: ignore` is
+        // Pins the documented parser behaviour: a comment runs to end of
+        // line, so everything after its `#` is one comment. So `# zorilla: ignore[ZR001]  # zorilla: ignore` is
         // parsed as a bracketed directive for ZR001 only — the trailing
         // bare `ignore` is consumed inside the bracket scan and silently
         // discarded. ZR002 must therefore stay un-suppressed; if a future
@@ -647,6 +669,23 @@ mod tests {
         let s = Suppressions::from_source("x = 1  # zorilla: ignore [ZR001]\n");
         assert!(s.is_suppressed(1, "ZR001"));
         assert!(!s.is_suppressed(1, "ZR002"));
+    }
+
+    #[test]
+    fn hash_inside_a_string_does_not_hide_the_directive_after_it() {
+        let s = Suppressions::from_source("a = \"/x.css#y\"  # zorilla: ignore[ZR005] -- URL\n");
+        assert!(s.is_suppressed(1, "ZR005"));
+        assert!(!s.is_suppressed(1, "ZR001"));
+    }
+
+    #[test]
+    fn directive_text_inside_a_string_is_not_a_directive() {
+        let s = Suppressions::from_source(
+            "a = \"# zorilla: ignore\"\nb = \"\"\"\n# zorilla: ignore-file\n\"\"\"\n",
+        );
+        assert!(!s.is_suppressed(1, "ZR005"));
+        assert!(!s.is_suppressed(3, "ZR005"));
+        assert!(!s.suppresses_code("ZR005"));
     }
 
     // --- Statement scope (`from_tree`) ---
