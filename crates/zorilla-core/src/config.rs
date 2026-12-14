@@ -13,7 +13,7 @@
 //!
 //! Rule-specific config shapes defined so far: [`Zr003Config`] (assertion
 //! helpers), [`Zr004Config`] (`max_asserts`), [`Zr005Config`]
-//! (`allowed_prefixes`, `extra_pure_callees`), [`Zr006Config`] (`max_patches`), and
+//! (`allowed_prefixes`, `extra_pure_callees`, `extra_client_receivers`), [`Zr006Config`] (`max_patches`), and
 //! [`Zr008Config`] (`max_patches` for context-manager patches). Future
 //! phases add more.
 
@@ -111,6 +111,18 @@ pub(crate) fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(joined.components().collect())
 }
 
+/// Built-in receiver names for the ZR005 `TestClient` route carve-out.
+///
+/// A call shaped like `<receiver>.<verb>("/path")` (or
+/// `self.<receiver>.<verb>(...)`) on one of these names, with `<verb>` an
+/// HTTP method, treats its first positional literal as a route, not a
+/// mystery guest. Any name ending in `_client` also counts. Users extend
+/// the list via `[tool.zorilla.rules.ZR005] extra_client_receivers = [...]`.
+/// Deliberately omitted: browser-automation receivers like `e2e`, `page`,
+/// `browser`.
+pub const DEFAULT_ZR005_CLIENT_RECEIVERS: &[&str] =
+    &["client", "http", "test_client", "app", "api", "async_client", "ac", "authenticated_client"];
+
 /// Effective configuration after merging file + defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -207,6 +219,9 @@ pub struct Zr005Config {
     /// final identifier is in this set is parser input, not a resource.
     /// See [`DEFAULT_ZR005_PURE_CALLEES`].
     pub pure_callees: HashSet<String>,
+    /// Merged set of built-in + user-supplied test-client receiver names.
+    /// See [`DEFAULT_ZR005_CLIENT_RECEIVERS`].
+    pub client_receivers: HashSet<String>,
 }
 
 impl Default for Zr005Config {
@@ -214,6 +229,10 @@ impl Default for Zr005Config {
         Self {
             allowed_prefixes: Vec::new(),
             pure_callees: DEFAULT_ZR005_PURE_CALLEES.iter().map(|s| (*s).to_string()).collect(),
+            client_receivers: DEFAULT_ZR005_CLIENT_RECEIVERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 }
@@ -308,6 +327,8 @@ struct RawZr005 {
     allowed_prefixes: Option<Vec<String>>,
     #[serde(default)]
     extra_pure_callees: Option<Vec<String>>,
+    #[serde(default)]
+    extra_client_receivers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, Clone)]
@@ -497,6 +518,11 @@ impl Config {
             pure_callees.extend(extra.iter().cloned());
         }
 
+        let mut client_receivers = Zr005Config::default().client_receivers;
+        if let Some(extra) = &self.rules.zr005.extra_client_receivers {
+            client_receivers.extend(extra.iter().cloned());
+        }
+
         let max_patches = self.rules.zr006.max_patches.unwrap_or(DEFAULT_ZR006_MAX_PATCHES);
 
         let zr008_max_patches = self.rules.zr008.max_patches.unwrap_or(DEFAULT_ZR008_MAX_PATCHES);
@@ -505,7 +531,7 @@ impl Config {
             disabled,
             zr003: Zr003Config { helpers },
             zr004: Zr004Config { max_asserts },
-            zr005: Zr005Config { allowed_prefixes, pure_callees },
+            zr005: Zr005Config { allowed_prefixes, pure_callees, client_receivers },
             zr006: Zr006Config { max_patches },
             zr008: Zr008Config { max_patches: zr008_max_patches },
         }
@@ -959,6 +985,30 @@ include = [\"root/**/*.py\"]\n",
             !rc.zr005.pure_callees.contains("Path"),
             "`Path` opens files after construction and must stay opt-in"
         );
+    }
+
+    #[test]
+    fn rule_config_merges_extra_client_receivers_into_zr005() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("zorilla.toml"),
+            "[rules.ZR005]\nextra_client_receivers = [\"viewer\", \"anon\"]\n",
+        )
+        .unwrap();
+        let rc = Config::discover(tmp.path()).unwrap().rule_config();
+        assert!(rc.zr005.client_receivers.contains("viewer"));
+        assert!(rc.zr005.client_receivers.contains("anon"));
+        // Built-ins survive the merge.
+        assert!(rc.zr005.client_receivers.contains("client"));
+    }
+
+    #[test]
+    fn rule_config_defaults_zr005_client_receivers_to_builtins() {
+        let rc = Config::default().rule_config();
+        for name in DEFAULT_ZR005_CLIENT_RECEIVERS {
+            assert!(rc.zr005.client_receivers.contains(*name), "built-in receiver {name} missing");
+        }
+        assert!(!rc.zr005.client_receivers.contains("viewer"));
     }
 
     #[test]

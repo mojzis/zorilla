@@ -39,6 +39,7 @@ exclude = ["**/fixtures/**"]
 | `ZR004.max_asserts` | `4` | multi-subject asserts are the convention here and drown the rest |
 | `ZR005.allowed_prefixes` | `[]` | a literal path or URL is genuinely local and safe |
 | `ZR005.extra_pure_callees` | `[]` | a project-local parser never opens the literal it gets |
+| `ZR005.extra_client_receivers` | `[]` | a test-client fixture named `viewer` has its routes flagged |
 | `ZR006.max_patches` | `3` | stacked `@patch` decorators are irreducible in this suite |
 | `ZR008.max_patches` | `3` | the same, for `with patch(...)` context managers |
 
