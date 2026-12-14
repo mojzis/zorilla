@@ -55,7 +55,10 @@
 //!   string is not a request target.
 //! - **`TestClient` route** (`client.get("/path")`) — the first positional
 //!   argument to an HTTP-verb method on a known test-client receiver is a
-//!   fixture-like route reference, not a mystery guest.
+//!   fixture-like route reference, not a mystery guest. A receiver is a
+//!   built-in or `extra_client_receivers` name, any `*_client` name, or a
+//!   parameter of the test annotated with a test-client type
+//!   (`viewer: TestClient`).
 //! - **Attribute-assignment RHS** (`obj.attr = "..."`, or one call deep
 //!   `obj.attr = helper("...")`) — setup data attached to an object
 //!   (often a mock), not a resource the test opens.
@@ -147,20 +150,14 @@ use crate::rules::{Context, Rule};
 /// terminal and any future JSON consumer.
 const MESSAGE_LITERAL_MAX: usize = 80;
 
-/// Receiver identifiers that name HTTP test-client objects in `FastAPI` /
-/// Starlette / Flask test suites. A call shaped like `<receiver>.<method>`
-/// (or `self.<receiver>.<method>`) whose `<method>` is an HTTP verb is
-/// treated as a `TestClient` route reference — the first positional
-/// string argument is a fixture-like route path, not a mystery guest.
-///
-/// In addition to this literal list, any identifier ending in `_client`
-/// (e.g. `admin_client`, `kube_client`, `service_client`) is also
-/// recognised as a `TestClient` receiver — see [`matches_receiver`].
-/// Deliberately omitted: browser-automation receivers like `e2e`, `page`,
-/// `browser`. Suites using those paradigms should reach for
-/// `# zorilla: ignore-file[ZR005]`.
-const RECEIVER_NAMES: &[&str] =
-    &["client", "http", "test_client", "app", "api", "async_client", "ac", "authenticated_client"];
+/// Type names (final identifier of a parameter annotation) that mark a
+/// test-function parameter as an HTTP test client, whatever the parameter
+/// is called: `viewer: TestClient`, `api: httpx.AsyncClient`,
+/// `web: FlaskClient`, `raw: httpx.Client`. Such a parameter counts as a
+/// receiver for the `TestClient` route carve-out alongside the names in
+/// [`crate::config::DEFAULT_ZR005_CLIENT_RECEIVERS`] and
+/// `extra_client_receivers`.
+const CLIENT_TYPE_NAMES: &[&str] = &["TestClient", "AsyncClient", "FlaskClient", "Client"];
 
 /// HTTP verb method names accepted by the `TestClient` heuristic.
 const HTTP_METHODS: &[&str] =
@@ -216,10 +213,14 @@ impl Rule for MysteryGuestRule {
             let Some(body) = test_fn.child_by_field_name("body") else {
                 continue;
             };
+            let receivers = Receivers {
+                names: &ctx.config.zr005.client_receivers,
+                annotated: client_typed_params(test_fn, ctx.source),
+            };
             let _ = walk_descendants::<()>(body, |node| {
                 if node.kind() == "string"
                     && !is_assert_message(node)
-                    && !is_in_test_client_call(node, ctx.source)
+                    && !is_in_test_client_call(node, ctx.source, &receivers)
                     && !is_in_attribute_assignment_rhs(node)
                     && !is_in_membership_assert(node)
                     && !is_in_equality_assert(node)
@@ -262,9 +263,9 @@ impl Rule for MysteryGuestRule {
 ///
 /// Used to skip route literals like `client.get("/api/v1/users")` —
 /// these are fixture-like references to the system under test, not
-/// mystery-guest external resources. See the `RECEIVER_NAMES` /
-/// `HTTP_METHODS` constants at the top of the module.
-fn is_in_test_client_call(string_node: Node<'_>, source: &str) -> bool {
+/// mystery-guest external resources. See [`Receivers`] and the
+/// `HTTP_METHODS` constant at the top of the module.
+fn is_in_test_client_call(string_node: Node<'_>, source: &str, receivers: &Receivers<'_>) -> bool {
     // The literal's immediate parent must be the call's `argument_list`.
     // Climb at most one step (string → argument_list); strings that are
     // nested inside a dict / tuple / call argument first don't count as
@@ -313,21 +314,39 @@ fn is_in_test_client_call(string_node: Node<'_>, source: &str) -> bool {
     let Some(object) = func.child_by_field_name("object") else {
         return false;
     };
-    matches_receiver(object, source)
+    matches_receiver(object, source, receivers)
+}
+
+/// What counts as a test-client receiver inside one test function.
+struct Receivers<'a> {
+    /// Built-in + `extra_client_receivers` names; match anywhere, also as
+    /// `self.<name>`.
+    names: &'a HashSet<String>,
+    /// This test's own parameters annotated with a type in
+    /// [`CLIENT_TYPE_NAMES`]; match only as a bare identifier.
+    annotated: Vec<&'a str>,
+}
+
+impl Receivers<'_> {
+    /// A configured name, or any identifier ending in `_client` (the
+    /// underscore is required: `clientmgr` does not match, `admin_client`
+    /// and `kube_client` do).
+    fn is_receiver_name(&self, name: &str) -> bool {
+        self.names.contains(name) || name.ends_with("_client")
+    }
 }
 
 /// Does `object` name a TestClient-style receiver? Accepts either a bare
-/// identifier or an `attribute` of the form `self.<receiver>`. The
-/// identifier matches when it is listed in `RECEIVER_NAMES` OR when it
-/// ends with the `_client` suffix (the underscore is required — see
-/// [`is_receiver_name`]).
-fn matches_receiver(object: Node<'_>, source: &str) -> bool {
+/// identifier or an `attribute` of the form `self.<receiver>`. A bare
+/// identifier also matches a parameter of the enclosing test annotated
+/// with a test-client type.
+fn matches_receiver(object: Node<'_>, source: &str, receivers: &Receivers<'_>) -> bool {
     match object.kind() {
         "identifier" => {
             let Ok(name) = object.utf8_text(source.as_bytes()) else {
                 return false;
             };
-            is_receiver_name(name)
+            receivers.is_receiver_name(name) || receivers.annotated.contains(&name)
         }
         "attribute" => {
             // `self.<receiver>` — the `object` field is the identifier
@@ -350,20 +369,48 @@ fn matches_receiver(object: Node<'_>, source: &str) -> bool {
             let Ok(name) = attr.utf8_text(source.as_bytes()) else {
                 return false;
             };
-            is_receiver_name(name)
+            receivers.is_receiver_name(name)
         }
         _ => false,
     }
 }
 
-/// An identifier counts as a `TestClient` receiver if it matches a literal
-/// in `RECEIVER_NAMES` OR ends with the suffix `_client`. The underscore
-/// separator is required: `clientmgr` does not match, but `admin_client`
-/// and `kube_client` do. This generalises rollout-discovered receivers
-/// (`authenticated_client`, `admin_client`, `kube_client`, …) without
-/// inflating the literal list.
-fn is_receiver_name(name: &str) -> bool {
-    RECEIVER_NAMES.contains(&name) || name.ends_with("_client")
+/// Names of `test_fn`'s parameters whose annotation's final identifier is
+/// in [`CLIENT_TYPE_NAMES`] — `viewer: TestClient`,
+/// `api: httpx.AsyncClient = ...`. Wrapped annotations
+/// (`Optional[TestClient]`, `TestClient | None`) and string annotations
+/// are not looked into.
+fn client_typed_params<'a>(test_fn: Node<'_>, source: &'a str) -> Vec<&'a str> {
+    let Some(params) = test_fn.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter_map(|param| {
+            let name = match param.kind() {
+                // `name: T` — the identifier carries no field name.
+                "typed_parameter" => param.named_child(0)?,
+                // `name: T = default`.
+                "typed_default_parameter" => param.child_by_field_name("name")?,
+                _ => return None,
+            };
+            if name.kind() != "identifier" {
+                return None;
+            }
+            let annotation = param.child_by_field_name("type")?.named_child(0)?;
+            let type_name = match annotation.kind() {
+                "identifier" => annotation,
+                "attribute" => annotation.child_by_field_name("attribute")?,
+                _ => return None,
+            };
+            let type_name = type_name.utf8_text(source.as_bytes()).ok()?;
+            CLIENT_TYPE_NAMES
+                .contains(&type_name)
+                .then(|| name.utf8_text(source.as_bytes()).ok())
+                .flatten()
+        })
+        .collect()
 }
 
 /// Extract the *content* of a tree-sitter `string` node — the text inside
@@ -1288,7 +1335,7 @@ def test_with_headers():
 
     #[test]
     fn fires_when_receiver_name_not_in_heuristic() {
-        // `random_thing` is not in RECEIVER_NAMES → ZR005 still fires.
+        // `random_thing` is not a known receiver → ZR005 still fires.
         let src = "\
 def test_misc():
     resp = random_thing.get(\"/x\")
@@ -1962,6 +2009,100 @@ def test_literal_error_context():
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].line, 4);
         assert_eq!(out[0].column, 17);
+    }
+
+    #[test]
+    fn fires_on_unlisted_receiver_without_config() {
+        // `viewer` is neither built in nor `_client`-suffixed.
+        let src = "\
+def test_bundle_list_is_served(viewer):
+    assert viewer.get(\"/\").status_code == 200
+";
+        assert_eq!(run(src).len(), 1);
+    }
+
+    #[test]
+    fn extra_client_receivers_silences_listed_receiver() {
+        let src = "\
+def test_bundle_list_is_served(viewer):
+    assert viewer.get(\"/\").status_code == 200
+    resp = anon.post(\"/login\")
+";
+        let mut cfg = Config::default().rule_config();
+        cfg.zr005.client_receivers.insert("viewer".to_string());
+        cfg.zr005.client_receivers.insert("anon".to_string());
+        assert!(run_with(src, &cfg).is_empty());
+    }
+
+    #[test]
+    fn extra_client_receivers_applies_to_self_attribute() {
+        let src = "\
+class TestBundles:
+    def test_lists(self):
+        resp = self.viewer.get(\"/bundles\")
+        assert resp.ok
+";
+        let mut cfg = Config::default().rule_config();
+        cfg.zr005.client_receivers.insert("viewer".to_string());
+        assert!(run_with(src, &cfg).is_empty());
+    }
+
+    #[test]
+    fn extra_client_receivers_keeps_non_route_literals_firing() {
+        // Only the first positional argument of an HTTP verb is a route.
+        let src = "\
+def test_fetch(viewer):
+    data = viewer.load(\"/etc/hosts\")
+    assert data
+";
+        let mut cfg = Config::default().rule_config();
+        cfg.zr005.client_receivers.insert("viewer".to_string());
+        assert_eq!(run_with(src, &cfg).len(), 1);
+    }
+
+    #[test]
+    fn does_not_fire_on_route_of_param_annotated_as_test_client() {
+        let src = "\
+def test_bundle_list_is_served(viewer: TestClient) -> None:
+    assert viewer.get(\"/\").status_code == 200
+";
+        assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn does_not_fire_on_route_of_param_annotated_with_dotted_client_type() {
+        let src = "\
+async def test_lists(api_conn: httpx.AsyncClient, web: flask.testing.FlaskClient, raw: httpx.Client = None):
+    await api_conn.get(\"/a\")
+    web.post(\"/b\")
+    raw.delete(\"/c\")
+";
+        assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn fires_when_param_annotation_is_not_a_client_type() {
+        let src = "\
+def test_reads(store: Storage):
+    data = store.get(\"/etc/hosts\")
+    assert data
+";
+        assert_eq!(run(src).len(), 1);
+    }
+
+    #[test]
+    fn client_annotation_does_not_leak_into_another_test() {
+        let src = "\
+def test_one(viewer: TestClient):
+    assert viewer.get(\"/\").ok
+
+
+def test_two(viewer):
+    assert viewer.get(\"/\").ok
+";
+        let out = run(src);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].line, 6);
     }
 
     #[test]
