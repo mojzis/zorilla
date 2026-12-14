@@ -269,9 +269,12 @@ hook up.
 
 ## Configuration
 
-zorilla searches upward from the working directory for either
-`zorilla.toml` or a `pyproject.toml` containing `[tool.zorilla]`. The
-first match wins.
+zorilla searches upward from the first path you name (the working
+directory by default) for either `zorilla.toml` or a `pyproject.toml`
+containing `[tool.zorilla]`, stopping at the repository root. The first
+match wins; a `pyproject.toml` without `[tool.zorilla]` (a uv-workspace
+member's, say) is skipped. `zorilla check -v` prints the config file it
+used to stderr.
 
 ```toml
 # pyproject.toml

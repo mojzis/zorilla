@@ -915,3 +915,124 @@ fn check_json_output_carries_no_triage_footer() {
         .code(1)
         .stdout(contains("zorilla guide triage").not());
 }
+
+/// A uv-workspace-shaped tree: the zorilla config lives in the root
+/// `pyproject.toml`, the member has its own `pyproject.toml` without a
+/// `[tool.zorilla]` table, and the root holds `.git`. Returns the member dir.
+fn uv_workspace(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(root.join(".git")).expect("writing workspace fixture");
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n\
+         [tool.zorilla]\nexclude = [\"packages/web/tests/legacy/**\"]\n\n\
+         [tool.zorilla.rules.ZR001]\nenabled = false\n",
+    )
+    .expect("writing workspace fixture");
+    let member = root.join("packages").join("web");
+    std::fs::create_dir_all(member.join("tests").join("legacy"))
+        .expect("writing workspace fixture");
+    std::fs::write(member.join("pyproject.toml"), "[project]\nname = \"web\"\n")
+        .expect("writing workspace fixture");
+    // ZR001 fires here unless the root config is honoured.
+    std::fs::write(
+        member.join("tests").join("test_a.py"),
+        "def test_x():\n    if True:\n        assert True\n",
+    )
+    .expect("writing workspace fixture");
+    // Excluded by the root config's root-anchored glob.
+    std::fs::write(
+        member.join("tests").join("legacy").join("test_old.py"),
+        "def test_y():\n    assert 1 + 1 == 2\n",
+    )
+    .expect("writing workspace fixture");
+    member
+}
+
+#[test]
+fn check_from_workspace_member_uses_root_config() {
+    // Regression for #65: run from the member folder with the default
+    // `.` path, zorilla must skip the member's table-less pyproject.toml
+    // and honour the root `[tool.zorilla]`, giving the same result as
+    // running from the root.
+    let tmp = TempDir::new().unwrap();
+    let member = uv_workspace(tmp.path());
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(&member)
+        .arg("check")
+        .arg(".")
+        .assert()
+        .success()
+        .stdout(contains("0 findings in 1 files discovered."));
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(&member)
+        .arg("check")
+        .assert()
+        .success()
+        .stdout(contains("0 findings in 1 files discovered."));
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(tmp.path())
+        .arg("check")
+        .arg("packages/web")
+        .assert()
+        .success()
+        .stdout(contains("0 findings in 1 files discovered."));
+}
+
+#[test]
+fn config_discovery_stops_at_repository_root() {
+    // A config above the repository root belongs to some other project:
+    // a checkout nested inside it must not pick it up.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("zorilla.toml"), "[rules.ZR001]\nenabled = false\n").unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("tests").join("test_a.py"),
+        "def test_x():\n    if True:\n        assert True\n",
+    )
+    .unwrap();
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(&repo)
+        .arg("check")
+        .assert()
+        .code(1)
+        .stdout(contains("ZR001"));
+}
+
+#[test]
+fn check_verbose_names_the_config_file_used() {
+    let tmp = TempDir::new().unwrap();
+    let member = uv_workspace(tmp.path());
+    let expected = tmp.path().join("pyproject.toml");
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(&member)
+        .args(["check", "-v"])
+        .assert()
+        .success()
+        .stderr(contains(format!("zorilla: config: {}", expected.display())));
+}
+
+#[test]
+fn check_verbose_says_when_no_config_was_found() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+
+    Command::cargo_bin("zorilla")
+        .unwrap()
+        .current_dir(tmp.path())
+        .args(["check", "--verbose"])
+        .assert()
+        .success()
+        .stderr(contains("zorilla: config: none found, using defaults"));
+}

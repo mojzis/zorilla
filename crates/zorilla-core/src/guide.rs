@@ -103,12 +103,10 @@ pub enum Selection {
 /// repository root must not be told the repository is unconfigured and handed
 /// setup instructions for a second one.
 ///
-/// One deliberate difference: the walk stops at the directory holding `.git`.
-/// `discover` is unbounded because a lint run should honour whatever config it
-/// is given; this answers "is zorilla set up in *this repository*", and a
-/// `zorilla.toml` in a parent checkout is not an answer to that. Outside a
-/// checkout there is no boundary to find and the walk runs to the filesystem
-/// root, exactly as `discover` does.
+/// Like `discover`, the walk stops at the directory holding `.git`: a
+/// `zorilla.toml` in a parent checkout belongs to some other project. Outside
+/// a checkout there is no boundary to find and the walk runs to the filesystem
+/// root.
 ///
 /// Unreadable or unparseable files are treated as absent rather than as errors:
 /// a broken `pyproject.toml` is a reason to say "not configured", not a reason

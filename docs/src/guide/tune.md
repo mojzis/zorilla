@@ -22,7 +22,8 @@ is your reason and is ignored by the parser, so always write one.
 *replace* the defaults rather than extending them, so list every pattern you
 want. Explicit paths -- positional arguments, `--files`, `--files-from` --
 bypass `include`, but `exclude` still applies: a hook lints every file it was
-handed that is not excluded, and silently skips the rest.
+handed that is not excluded, and silently skips the rest. Globs match paths
+relative to the path you name and to the config file's directory.
 
 ```toml
 [tool.zorilla]
@@ -49,11 +50,10 @@ max_asserts = 6
 Rule table keys are case-sensitive and uppercase: `[rules.zr004]` is silently
 ignored, `[rules.ZR004]` is not.
 
-**Precedence.** `zorilla.toml` > `pyproject.toml [tool.zorilla]` > defaults,
-applied per directory. Discovery walks upward from the first path you name; in
-each directory it checks `zorilla.toml`, then `pyproject.toml [tool.zorilla]`,
-and the first directory holding either wins outright. A `pyproject.toml` with no
-`[tool.zorilla]` table is skipped and the walk continues. Files are never
-merged: a nested config replaces the one above it wholesale.
+**Precedence.** `zorilla.toml` > `pyproject.toml [tool.zorilla]` > defaults.
+Discovery walks upward from the first path you name, stopping at the `.git`
+root; the first directory holding either file wins and is never merged with
+another. A `pyproject.toml` with no `[tool.zorilla]` (a workspace member's) is
+skipped. `zorilla check -v` names the config used.
 
 next: run `zorilla list-rules`

@@ -35,6 +35,14 @@ pub enum DiscoveryError {
 /// - a directory is walked recursively (honoring ignore files) and the
 ///   same include/exclude rules are applied to each entry.
 ///
+/// Globs are matched against the path relative to the walked directory
+/// and, when the config came from a file, against the path relative to
+/// the directory holding that file: a file is included when either
+/// matches `include`, and excluded when either matches `exclude`. The
+/// second anchor makes a root-anchored glob such as
+/// `packages/web/tests/legacy/**` behave the same whether zorilla runs
+/// from the repository root or from `packages/web`.
+///
 /// Results are de-duplicated while preserving first-seen order.
 pub fn discover<P: AsRef<Path>>(
     paths: &[P],
@@ -42,6 +50,7 @@ pub fn discover<P: AsRef<Path>>(
 ) -> Result<Vec<PathBuf>, DiscoveryError> {
     let include = build_globset(&config.include)?;
     let exclude = build_globset(&config.exclude)?;
+    let root = config.root();
 
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -58,12 +67,17 @@ pub fn discover<P: AsRef<Path>>(
             // want it linted, even when its name doesn't match
             // `test_*.py`. `exclude` still applies so users can skip
             // generated files by path convention.
-            if !exclude.is_match(path) && seen.insert(path.to_path_buf()) {
+            let excluded = exclude.is_match(path)
+                || root_relative(path, root).is_some_and(|r| exclude.is_match(r));
+            if !excluded && seen.insert(path.to_path_buf()) {
                 out.push(path.to_path_buf());
             }
             continue;
         }
 
+        // Where the walked directory sits under the config root, if it
+        // does; resolved once per directory rather than once per file.
+        let walk_from_root = root_relative(path, root);
         let walker = WalkBuilder::new(path).build();
         for entry in walker {
             let entry = entry
@@ -73,7 +87,10 @@ pub fn discover<P: AsRef<Path>>(
             }
             let candidate = entry.into_path();
             let rel = candidate.strip_prefix(path).unwrap_or(&candidate);
-            if matches(rel, &include, &exclude) && seen.insert(candidate.clone()) {
+            let from_root = walk_from_root.as_ref().map(|prefix| prefix.join(rel));
+            if matches(rel, from_root.as_deref(), &include, &exclude)
+                && seen.insert(candidate.clone())
+            {
                 out.push(candidate);
             }
         }
@@ -92,11 +109,20 @@ fn build_globset(patterns: &[String]) -> Result<GlobSet, DiscoveryError> {
     builder.build().map_err(|source| DiscoveryError::Glob { pattern: patterns.join(","), source })
 }
 
-fn matches(path: &Path, include: &GlobSet, exclude: &GlobSet) -> bool {
-    if exclude.is_match(path) {
+/// `path` relative to the config root, if there is a root and `path`
+/// lies under it.
+fn root_relative(path: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let root = root?;
+    let abs = crate::config::absolutize(path).ok()?;
+    abs.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
+fn matches(rel: &Path, from_root: Option<&Path>, include: &GlobSet, exclude: &GlobSet) -> bool {
+    let candidates = || std::iter::once(rel).chain(from_root);
+    if candidates().any(|p| exclude.is_match(p)) {
         return false;
     }
-    include.is_match(path)
+    candidates().any(|p| include.is_match(p))
 }
 
 #[cfg(test)]
@@ -184,5 +210,42 @@ mod tests {
         let cfg = Config::default();
         let files = discover(&[&missing], &cfg).unwrap();
         assert!(files.is_empty());
+    }
+
+    #[test]
+    fn exclude_glob_anchored_at_config_root_applies_when_walking_a_subdirectory() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("zorilla.toml"),
+            "exclude = [\"packages/web/tests/legacy/**\"]\n",
+        )
+        .unwrap();
+        let member = tmp.path().join("packages/web");
+        touch(&member.join("tests/test_kept.py"));
+        touch(&member.join("tests/legacy/test_old.py"));
+
+        let cfg = Config::discover(&member).unwrap();
+        let files = discover(&[&member], &cfg).unwrap();
+        assert_eq!(files, vec![member.join("tests/test_kept.py")]);
+
+        let explicit = member.join("tests/legacy/test_old.py");
+        assert!(discover(&[&explicit], &cfg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn include_glob_anchored_at_config_root_applies_when_walking_a_subdirectory() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("zorilla.toml"),
+            "include = [\"packages/web/checks/*.py\"]\n",
+        )
+        .unwrap();
+        let member = tmp.path().join("packages/web");
+        touch(&member.join("checks/smoke.py"));
+        touch(&member.join("src/app.py"));
+
+        let cfg = Config::discover(&member).unwrap();
+        let files = discover(&[&member], &cfg).unwrap();
+        assert_eq!(files, vec![member.join("checks/smoke.py")]);
     }
 }
