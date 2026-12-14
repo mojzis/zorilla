@@ -44,6 +44,9 @@ enum Command {
         /// for that file. Files not in the manifest are kept entirely.
         #[arg(long, value_name = "FILE", conflicts_with = "files_from")]
         changed_lines: Option<PathBuf>,
+        /// Print which config file was used (to stderr).
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Print short instructions for using zorilla here.
     ///
@@ -80,6 +83,9 @@ enum Command {
         /// Additional path to scan. May be repeated.
         #[arg(long = "files", value_name = "PATH")]
         files: Vec<PathBuf>,
+        /// Print which config file was used (to stderr).
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Print a per-file overview of a scan (findings grouped by file,
     /// with a trailing count of clean files). Always exits 0 — this is
@@ -98,6 +104,9 @@ enum Command {
         /// Additional path to scan. May be repeated.
         #[arg(long = "files", value_name = "PATH")]
         files: Vec<PathBuf>,
+        /// Print which config file was used (to stderr).
+        #[arg(short, long)]
+        verbose: bool,
     },
 }
 
@@ -130,8 +139,8 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     match cli.command {
-        Command::Check { paths, format, files_from, files, changed_lines } => {
-            check(paths, format, files_from.as_deref(), files, changed_lines.as_deref())
+        Command::Check { paths, format, files_from, files, changed_lines, verbose } => {
+            check(paths, format, files_from.as_deref(), files, changed_lines.as_deref(), verbose)
         }
         Command::Guide { topic } => {
             print!("{}", guide_output(topic));
@@ -139,11 +148,11 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::ListRules => Ok(list_rules()),
         Command::Explain { code } => Ok(explain(&code)),
-        Command::Stats { paths, format, files_from, files } => {
-            stats(paths, format, files_from.as_deref(), files)
+        Command::Stats { paths, format, files_from, files, verbose } => {
+            stats(paths, format, files_from.as_deref(), files, verbose)
         }
-        Command::Overview { paths, format, files_from, files } => {
-            overview(paths, format, files_from.as_deref(), files)
+        Command::Overview { paths, format, files_from, files, verbose } => {
+            overview(paths, format, files_from.as_deref(), files, verbose)
         }
     }
 }
@@ -172,6 +181,7 @@ fn check(
     files_from: Option<&Path>,
     files: Vec<PathBuf>,
     changed_lines: Option<&Path>,
+    verbose: bool,
 ) -> anyhow::Result<ExitCode> {
     let changed = match changed_lines {
         Some(src) => Some(ChangedLines::from_path(src).context("parsing --changed-lines")?),
@@ -194,7 +204,7 @@ fn check(
         changed.as_ref().map(|cl| cl.paths().map(Path::to_path_buf).collect()).unwrap_or_default();
 
     let paths = resolve_inputs(paths, files, files_from, manifest_paths)?;
-    let config = load_config_for(&paths)?;
+    let config = load_config_for(&paths, verbose)?;
 
     let report = lint_with_filter(&paths, &config, changed.as_ref()).context("running lint")?;
     // Use the first user-supplied path as the base for display paths —
@@ -223,9 +233,10 @@ fn stats(
     format: SummaryFormat,
     files_from: Option<&Path>,
     files: Vec<PathBuf>,
+    verbose: bool,
 ) -> anyhow::Result<ExitCode> {
     let paths = resolve_inputs(paths, files, files_from, Vec::new())?;
-    let config = load_config_for(&paths)?;
+    let config = load_config_for(&paths, verbose)?;
 
     let report = lint(&paths, &config).context("running lint")?;
     let stats = compute_stats(&report);
@@ -248,9 +259,10 @@ fn overview(
     format: SummaryFormat,
     files_from: Option<&Path>,
     files: Vec<PathBuf>,
+    verbose: bool,
 ) -> anyhow::Result<ExitCode> {
     let paths = resolve_inputs(paths, files, files_from, Vec::new())?;
-    let config = load_config_for(&paths)?;
+    let config = load_config_for(&paths, verbose)?;
 
     let report = lint(&paths, &config).context("running lint")?;
     let overview = compute_overview(&report);
@@ -310,12 +322,22 @@ fn resolve_inputs(
 /// picks up that project's `pyproject.toml` / `zorilla.toml`. Matches
 /// the behavior of ruff / black / mypy. Fall back to the path itself
 /// when it's a directory.
-fn load_config_for(paths: &[PathBuf]) -> anyhow::Result<Config> {
+///
+/// With `verbose`, name the config file used (or say none was found) on
+/// stderr, so stdout stays parseable for `--format json` / `sarif`.
+fn load_config_for(paths: &[PathBuf], verbose: bool) -> anyhow::Result<Config> {
     // `resolve_inputs` guarantees `paths` is non-empty; be defensive
     // anyway so a future refactor that bypasses it can't panic.
     let first = paths.first().map_or_else(|| Path::new("."), PathBuf::as_path);
     let search_start: &Path = if first.is_file() { first.parent().unwrap_or(first) } else { first };
-    Config::discover(search_start).context("loading configuration")
+    let config = Config::discover(search_start).context("loading configuration")?;
+    if verbose {
+        match config.source() {
+            Some(path) => eprintln!("zorilla: config: {}", path.display()),
+            None => eprintln!("zorilla: config: none found, using defaults"),
+        }
+    }
+    Ok(config)
 }
 
 /// Read paths (one per line) from either stdin (when `src == "-"`) or

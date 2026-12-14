@@ -101,6 +101,16 @@ pub const DEFAULT_ZR005_PURE_CALLEES: &[&str] = &[
     "PureWindowsPath",
 ];
 
+/// Make `path` absolute against the current directory, dropping `.`
+/// components (`Path::new("/a/b/.").parent()` is `/a`, not `/a/b`).
+///
+/// A stand-in for `std::path::absolute`, which is newer than the MSRV.
+pub(crate) fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
+    let joined =
+        if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+    Ok(joined.components().collect())
+}
+
 /// Effective configuration after merging file + defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -112,6 +122,9 @@ pub struct Config {
     /// per-rule structs used by the engine. Kept crate-visible-only — the
     /// public API is `rule_config()`.
     rules: RawRules,
+    /// The file this config was read from, as an absolute path; `None`
+    /// for [`Config::default`] (no config file found).
+    source: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -120,6 +133,7 @@ impl Default for Config {
             include: DEFAULT_INCLUDE.iter().map(|s| (*s).to_string()).collect(),
             exclude: DEFAULT_EXCLUDE.iter().map(|s| (*s).to_string()).collect(),
             rules: RawRules::default(),
+            source: None,
         }
     }
 }
@@ -348,9 +362,19 @@ impl Config {
     /// `pyproject.toml` (with `[tool.zorilla]`) or `zorilla.toml`. If
     /// nothing is found, returns [`Config::default`].
     ///
-    /// `start` is usually the current working directory.
+    /// A `pyproject.toml` without a `[tool.zorilla]` table is skipped and
+    /// the walk continues, so a uv-workspace member's own `pyproject.toml`
+    /// does not hide the workspace root's config. The walk stops at the
+    /// repository root (the directory holding `.git`): a config above it
+    /// belongs to some other project. Outside a checkout it runs to the
+    /// filesystem root.
+    ///
+    /// `start` is made absolute first: a relative `.` has no parent to
+    /// walk to.
     pub fn discover(start: &Path) -> Result<Self, ConfigError> {
-        let mut current = Some(start);
+        let start = absolutize(start)
+            .map_err(|source| ConfigError::Io { path: start.to_path_buf(), source })?;
+        let mut current = Some(start.as_path());
         while let Some(dir) = current {
             let zorilla_toml = dir.join("zorilla.toml");
             if zorilla_toml.is_file() {
@@ -364,6 +388,9 @@ impl Config {
                 }
             }
 
+            if dir.join(".git").exists() {
+                break;
+            }
             current = dir.parent();
         }
         Ok(Self::default())
@@ -375,7 +402,7 @@ impl Config {
             .map_err(|source| ConfigError::Io { path: path.to_path_buf(), source })?;
         let raw: RawConfig = toml::from_str(&text)
             .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })?;
-        Ok(Self::from_raw(raw))
+        Ok(Self::from_raw(raw, path))
     }
 
     fn try_load_pyproject(path: &Path) -> Result<Option<Self>, ConfigError> {
@@ -384,16 +411,32 @@ impl Config {
         let parsed: Pyproject = toml::from_str(&text)
             .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })?;
         let raw = parsed.tool.and_then(|t| t.zorilla);
-        Ok(raw.map(Self::from_raw))
+        Ok(raw.map(|raw| Self::from_raw(raw, path)))
     }
 
-    fn from_raw(raw: RawConfig) -> Self {
+    fn from_raw(raw: RawConfig, path: &Path) -> Self {
         let defaults = Self::default();
         Self {
             include: raw.include.unwrap_or(defaults.include),
             exclude: raw.exclude.unwrap_or(defaults.exclude),
             rules: raw.rules,
+            source: Some(absolutize(path).unwrap_or_else(|_| path.to_path_buf())),
         }
+    }
+
+    /// The config file this configuration was read from (absolute), or
+    /// `None` when no config file was found and defaults apply.
+    #[must_use]
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// The directory holding the config file — the anchor that
+    /// `include` / `exclude` globs are also matched against. `None` for
+    /// defaults.
+    #[must_use]
+    pub fn root(&self) -> Option<&Path> {
+        self.source().and_then(Path::parent)
     }
 
     /// Project the raw rule tables into the typed [`RuleConfig`] the
@@ -692,6 +735,56 @@ mod tests {
             .unwrap();
         let cfg = Config::discover(tmp.path()).unwrap();
         assert_eq!(cfg.include, Config::default().include);
+    }
+
+    #[test]
+    fn discover_skips_tableless_pyproject_and_keeps_walking() {
+        // uv workspace: the member's pyproject.toml has no [tool.zorilla],
+        // the root's does. Discovery from the member must find the root's.
+        let tmp = TempDir::new().unwrap();
+        let root_pyproject = tmp.path().join("pyproject.toml");
+        std::fs::write(
+            &root_pyproject,
+            "[tool.zorilla]
+include = [\"root/**/*.py\"]\n",
+        )
+        .unwrap();
+        let member = tmp.path().join("packages").join("web");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("pyproject.toml"), "[project]\nname = \"web\"\n").unwrap();
+
+        let cfg = Config::discover(&member).unwrap();
+        assert_eq!(cfg.include, vec!["root/**/*.py".to_string()]);
+        assert_eq!(cfg.source(), Some(root_pyproject.as_path()));
+        assert_eq!(cfg.root(), Some(tmp.path()));
+    }
+
+    #[test]
+    fn discover_stops_at_repository_root() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("zorilla.toml"), "include = [\"outer/**/*.py\"]\n").unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let sub = repo.join("tests");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let cfg = Config::discover(&sub).unwrap();
+        assert_eq!(cfg.include, Config::default().include);
+        assert_eq!(cfg.source(), None);
+    }
+
+    #[test]
+    fn discover_reads_config_in_the_repository_root_itself() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        let toml = tmp.path().join("zorilla.toml");
+        std::fs::write(&toml, "include = [\"here/**/*.py\"]\n").unwrap();
+        let sub = tmp.path().join("tests");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let cfg = Config::discover(&sub).unwrap();
+        assert_eq!(cfg.include, vec!["here/**/*.py".to_string()]);
+        assert_eq!(cfg.source(), Some(toml.as_path()));
     }
 
     #[test]
