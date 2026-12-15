@@ -32,8 +32,8 @@ holding; the order is roughly cheapest fix first.
    `ZR005.allowed_prefixes`; if it only ever feeds a parser the tool does not
    know, name that parser in `ZR005.extra_pure_callees`.
 8. ZR009 costly-grid: run the grid on a plain function without the costly
-   fixture, plus one wiring case with it; a fixture only fed to a call that
-   must raise becomes a stub.
+   fixture, plus one wiring case with it (or widen the fixture's scope); a
+   fixture only fed to a constructor that must raise becomes a stub.
 9. The smell is deliberate, and only then: `# zorilla: ignore[ZR001] -- <reason>`
    on the offending line. The reason is required; the code keeps it narrow.
 

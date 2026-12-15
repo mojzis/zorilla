@@ -1,10 +1,10 @@
 //! End-to-end tests for `ZR009 costly-grid`: config, the conftest
-//! pre-pass in `lint`, and the shared `costly_grid_4x4x4` example.
+//! pre-pass in `lint`, notes, and the shared `costly_grid_4x4x4` example.
 
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
-use zorilla_core::{lint, Config, Finding};
+use zorilla_core::{compute_stats, lint, Config, Finding, Report};
 
 fn example_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("costly_grid_4x4x4")
@@ -16,7 +16,7 @@ fn zr009(findings: &[Finding]) -> Vec<&Finding> {
 
 /// Write `files` (relative path, contents) under a fresh temp dir that
 /// is its own repository root, and lint it with the config it holds.
-fn lint_tree(files: &[(&str, &str)]) -> Vec<Finding> {
+fn lint_report(files: &[(&str, &str)]) -> Report {
     let tmp = TempDir::new().expect("test setup");
     std::fs::create_dir(tmp.path().join(".git")).expect("test setup");
     for (rel, text) in files {
@@ -25,11 +25,19 @@ fn lint_tree(files: &[(&str, &str)]) -> Vec<Finding> {
         std::fs::write(path, text).expect("test setup");
     }
     let config = Config::discover(tmp.path()).expect("test setup");
-    lint(&[tmp.path()], &config).expect("test setup").findings
+    lint(&[tmp.path()], &config).expect("test setup")
 }
 
-const ENABLED: &str = "[rules.ZR009]\nenabled = true\ncostly_fixtures = [\"postgres_server\"]\n";
+fn lint_tree(files: &[(&str, &str)]) -> Vec<Finding> {
+    lint_report(files).findings
+}
 
+fn enabled(costly: &str) -> String {
+    format!("[rules.ZR009]\nenabled = true\ncostly_fixtures = [\"{costly}\"]\n")
+}
+
+/// `postgres_server` is set up once per session; `connection` opens a
+/// connection per test, which is the per-case cost.
 const ROOT_CONFTEST: &str = "\
 import pytest
 
@@ -37,13 +45,13 @@ import pytest
 def postgres_server():
     yield 1
 
-@pytest.fixture(scope=\"session\")
-def database_url(postgres_server):
-    return 1
+@pytest.fixture
+def connection(postgres_server):
+    yield 1
 ";
 
 const SESSION_CONFTEST: &str =
-    "import pytest\n\n@pytest.fixture\ndef session(database_url):\n    return 1\n";
+    "import pytest\n\n@pytest.fixture\ndef session(connection):\n    return 1\n";
 
 const GRID_64: &str = "\
 import pytest
@@ -62,7 +70,7 @@ fn grid_using(fixture: &str) -> String {
 }
 
 #[test]
-fn shared_example_is_flagged_once_with_64_cases_and_the_chain() {
+fn shared_example_is_flagged_once_with_64_cases() {
     let dir = example_dir();
     let config = Config::discover(&dir).unwrap();
     let report = lint(&[&dir], &config).unwrap();
@@ -70,13 +78,12 @@ fn shared_example_is_flagged_once_with_64_cases_and_the_chain() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].file.ends_with("db/permissions/test_permissions.py"));
     assert_eq!(found[0].line, 29);
-    assert!(
-        found[0].message.starts_with(
-            "64 cases reach costly fixture postgres_server via seeded_db → session → database_url;"
-        ),
-        "{}",
-        found[0].message
+    assert_eq!(
+        found[0].message,
+        "64 cases each set up costly fixture seeded_db; test the rule as a plain function and \
+         keep one wiring case on the costly fixture, or give seeded_db a wider scope"
     );
+    assert!(report.notes.is_empty());
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -96,19 +103,27 @@ fn copy_tree(from: &Path, to: &Path) {
 fn a_test_file_linted_alone_still_sees_conftests_above_it() {
     // Copied out of `tests/fixtures/`, which the default `exclude` skips
     // when a file path is named explicitly — as a pre-commit hook does.
+    // Naming `session` (defined two conftests up) makes the chain visible.
     let tmp = TempDir::new().unwrap();
     copy_tree(&example_dir(), tmp.path());
+    std::fs::write(
+        tmp.path().join("zorilla.toml"),
+        "[rules.ZR009]\nenabled = true\ncostly_fixtures = [\"session\"]\n",
+    )
+    .unwrap();
     let file = tmp.path().join("db").join("permissions").join("test_permissions.py");
     let config = Config::discover(tmp.path()).unwrap();
     let report = lint(&[&file], &config).unwrap();
     assert_eq!(report.files_discovered, 1, "only the test file is linted");
-    assert_eq!(zr009(&report.findings).len(), 1);
+    let found = zr009(&report.findings);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.starts_with("64 cases reach costly fixture session via seeded_db;"));
 }
 
 #[test]
 fn rule_is_silent_unless_enabled() {
     let found = lint_tree(&[
-        ("zorilla.toml", "[rules.ZR009]\ncostly_fixtures = [\"postgres_server\"]\n"),
+        ("zorilla.toml", "[rules.ZR009]\ncostly_fixtures = [\"connection\"]\n"),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/conftest.py", SESSION_CONFTEST),
         ("tests/test_grid.py", &grid_using("session")),
@@ -116,7 +131,7 @@ fn rule_is_silent_unless_enabled() {
     assert!(zr009(&found).is_empty(), "{found:?}");
 
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/conftest.py", SESSION_CONFTEST),
         ("tests/test_grid.py", &grid_using("session")),
@@ -127,7 +142,7 @@ fn rule_is_silent_unless_enabled() {
 #[test]
 fn same_grid_without_a_costly_fixture_is_not_flagged() {
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/test_grid.py", &grid_using("tmp_path")),
     ]);
@@ -137,7 +152,7 @@ fn same_grid_without_a_costly_fixture_is_not_flagged() {
 #[test]
 fn costly_fixture_two_conftest_levels_up_is_flagged() {
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/conftest.py", SESSION_CONFTEST),
         ("tests/db/test_grid.py", &grid_using("session")),
@@ -146,15 +161,16 @@ fn costly_fixture_two_conftest_levels_up_is_flagged() {
     assert_eq!(found.len(), 1);
     assert!(found[0]
         .message
-        .starts_with("64 cases reach costly fixture postgres_server via session → database_url;"));
+        .starts_with("64 cases reach costly fixture connection via session; test the rule"));
+    assert!(found[0].message.ends_with("or give connection a wider scope"));
 }
 
 #[test]
 fn nearer_conftest_shadows_a_farther_one() {
     // tests/db/conftest.py redefines `session` without a database, so the
-    // test in tests/db/ never reaches postgres; tests/ still does.
+    // test in tests/db/ never reaches it; tests/ still does.
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/conftest.py", SESSION_CONFTEST),
         (
@@ -170,59 +186,73 @@ fn nearer_conftest_shadows_a_farther_one() {
 }
 
 #[test]
-fn session_scoped_chain_to_session_scoped_costly_fixture_is_not_flagged() {
+fn session_scoped_costly_fixture_behind_function_scoped_wrappers_is_not_flagged() {
+    // `session` and `connection` re-run per case, but they are thin: the
+    // named costly fixture is set up once per session.
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("postgres_server")),
         ("conftest.py", ROOT_CONFTEST),
-        ("tests/test_grid.py", &grid_using("database_url")),
+        ("tests/conftest.py", SESSION_CONFTEST),
+        ("tests/test_grid.py", &grid_using("session")),
     ]);
     assert!(zr009(&found).is_empty(), "{found:?}");
 }
 
 #[test]
-fn imported_or_computed_argvalues_are_not_flagged() {
-    for values in ["CASES", "[c for c in CASES]", "list(range(64))"] {
-        let test = format!(
-            "import pytest\nfrom tests.cases import CASES\n\n\
-             @pytest.mark.parametrize(\"a\", {values})\n\
-             def test_grid(database_url, session, a):\n    pass\n"
-        );
-        let found = lint_tree(&[
-            ("zorilla.toml", ENABLED),
-            ("conftest.py", ROOT_CONFTEST),
-            (
-                "tests/conftest.py",
-                "import pytest\n\n@pytest.fixture\ndef session(database_url):\n    return 1\n",
-            ),
-            ("tests/cases.py", "CASES = list(range(64))\n"),
-            ("tests/test_grid.py", &test),
-        ]);
-        assert!(zr009(&found).is_empty(), "{values}: {found:?}");
-    }
+fn uncountable_grid_is_a_note_that_does_not_fail_check() {
+    let test = "import pytest\nfrom tests.cases import CASES\n\n\
+                @pytest.mark.parametrize(\"a\", CASES)\n\
+                def test_grid(session, a):\n    assert a is not None\n";
+    let report = lint_report(&[
+        ("zorilla.toml", &enabled("connection")),
+        ("conftest.py", ROOT_CONFTEST),
+        ("tests/conftest.py", SESSION_CONFTEST),
+        ("tests/cases.py", "CASES = list(range(64))\n"),
+        ("tests/test_grid.py", test),
+    ]);
+    assert!(zr009(&report.findings).is_empty(), "{:?}", report.findings);
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+    assert_eq!(report.notes[0].code, "ZR009");
+    assert!(report.notes[0].message.starts_with("unknown grid size:"));
+    assert_eq!(compute_stats(&report).notes.get("ZR009"), Some(&1));
+
+    // A note is a result like any other: an inline suppression drops it.
+    let suppressed = test.replace(
+        "def test_grid(session, a):",
+        "def test_grid(session, a):  # zorilla: ignore[ZR009]",
+    );
+    let report = lint_report(&[
+        ("zorilla.toml", &enabled("connection")),
+        ("conftest.py", ROOT_CONFTEST),
+        ("tests/conftest.py", SESSION_CONFTEST),
+        ("tests/test_grid.py", &suppressed),
+    ]);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 #[test]
 fn autouse_and_usefixtures_from_conftest_reach_the_costly_fixture() {
     let auto = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         (
             "tests/conftest.py",
             "import pytest\n\n@pytest.fixture(autouse=True)\n\
-             def clean_db(database_url):\n    yield\n",
+             def clean_db(connection):\n    yield\n",
         ),
         ("tests/test_grid.py", &grid_using("tmp_path")),
     ]);
     let auto = zr009(&auto);
     assert_eq!(auto.len(), 1, "{auto:?}");
-    assert!(auto[0].message.contains("via clean_db → database_url;"), "{}", auto[0].message);
+    assert!(auto[0].message.contains("connection via clean_db;"), "{}", auto[0].message);
 
     let used = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         (
             "tests/conftest.py",
-            "import pytest\n\n@pytest.fixture\ndef clean_db(database_url):\n    yield\n",
+            "import pytest\n\n@pytest.fixture\ndef clean_db(connection):\n    yield\n",
         ),
         (
             "tests/test_grid.py",
@@ -238,7 +268,7 @@ fn autouse_and_usefixtures_from_conftest_reach_the_costly_fixture() {
 #[test]
 fn raises_only_fixture_from_conftest_is_flagged() {
     let found = lint_tree(&[
-        ("zorilla.toml", ENABLED),
+        ("zorilla.toml", &enabled("connection")),
         ("conftest.py", ROOT_CONFTEST),
         ("tests/conftest.py", SESSION_CONFTEST),
         (
@@ -251,5 +281,5 @@ fn raises_only_fixture_from_conftest_is_flagged() {
     let found = zr009(&found);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!((found[0].line, found[0].column), (3, 18));
-    assert!(found[0].message.contains("only passed into a call expected to raise"));
+    assert!(found[0].message.contains("only passed into a constructor expected to raise"));
 }

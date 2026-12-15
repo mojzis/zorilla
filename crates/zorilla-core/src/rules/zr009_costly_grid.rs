@@ -4,28 +4,30 @@
 //! # Rule
 //!
 //! The user names the fixtures that are expensive to build
-//! (`[tool.zorilla.rules.ZR009] costly_fixtures = ["postgres_server"]`).
+//! (`[tool.zorilla.rules.ZR009] costly_fixtures = ["seeded_db"]`).
 //! For every test the rule:
 //!
 //! 1. counts its cases: the product of every `@pytest.mark.parametrize`
 //!    on the test, its enclosing classes and `pytestmark`, times the
-//!    `params=` length of every fixture it pulls in. An argument list
-//!    counts when it is a list/tuple literal or a module-level name bound
-//!    once to one; anything else makes the count unknown, and an unknown
-//!    count is never flagged. A module that defines its own
-//!    `pytest_generate_tests` makes its tests' counts unknown;
+//!    `params=` length of every fixture it pulls in (see
+//!    [`crate::pytest_fixtures::literal_len`] for what counts). A module
+//!    that defines its own `pytest_generate_tests` makes its tests'
+//!    counts unknown;
 //! 2. follows the fixtures the test requests (parameters,
-//!    `usefixtures`, visible `autouse` fixtures) through the test module
-//!    and the `conftest.py` files above it
-//!    ([`crate::pytest_fixtures`]) to a costly fixture, along a chain
-//!    whose setup can repeat per case — some link (or the costly fixture
-//!    itself) is function-scoped or has a scope we cannot read;
-//! 3. fires when such a chain exists and the count exceeds
-//!    `max_costly_cases` (default 8).
+//!    `usefixtures`, visible `autouse` fixtures, `getfixturevalue`)
+//!    through the test module and the `conftest.py` files above it
+//!    ([`crate::pytest_fixtures`]) to a costly fixture whose **own** setup
+//!    can run per case: it is function-scoped, its scope cannot be read,
+//!    or it or a dependency is parametrized. Function-scoped wrappers in
+//!    between do not make a shared costly fixture per case;
+//! 3. fires when such a fixture is reached and the count exceeds
+//!    `max_costly_cases` (default 8). When the count is unknown it emits
+//!    a [`Severity::Note`] instead, which `stats` / `overview` show and
+//!    `check` does not gate on.
 //!
 //! A second check fires regardless of the count: a test parameter that
-//! reaches a costly fixture along such a chain, but that the test only
-//! ever passes as an argument to a call inside `with pytest.raises(...)`.
+//! reaches such a fixture but that the test only passes into a
+//! constructor call inside `with pytest.raises(...)`.
 //!
 //! **Reported location**: the `def` line for the grid check; the
 //! parameter in the signature for the `pytest.raises` check.
@@ -43,7 +45,7 @@ use crate::ast::{
 };
 use crate::pytest_fixtures::{
     collect_marks, fixture_parameters, literal_len, mark_named, usefixtures_names, FixtureLayer,
-    FixtureParams, Located, ModuleConstants, Resolver,
+    FixtureParams, FixtureScope, Located, ModuleConstants, Resolver,
 };
 use crate::report::{Finding, Severity};
 use crate::rules::{Context, Rule, RuleConfig};
@@ -109,26 +111,38 @@ impl Rule for CostlyGridRule {
             let resolver = Resolver::new(layers);
 
             let test = TestShape::read(test_fn, root, ctx.source, &consts, &resolver);
-            let graph = Graph { resolver: &resolver, overridden: &test.direct_values };
+            let graph = Graph {
+                resolver: &resolver,
+                overridden: &test.direct_values,
+                parametrized: &test.parametrized,
+            };
 
             let cases = if generates_tests { None } else { test.grid_cases(&graph) };
-            if let Some(cases) = cases.filter(|c| *c > cfg.max_costly_cases) {
-                if let Some(path) = graph.costly_path(&test.requests, &cfg.costly_fixtures) {
+            // An unknown count is never a finding, but a test that reaches
+            // a per-case costly fixture through it gets a note, which
+            // `stats` and `overview` show and `check` does not gate on.
+            let report = match cases {
+                Some(n) if n > cfg.max_costly_cases => Some((Severity::Warning, Some(n))),
+                None => Some((Severity::Note, None)),
+                Some(_) => None,
+            };
+            if let Some((severity, cases)) = report {
+                if let Some(hit) = graph.costly_path(&test.requests, &cfg.costly_fixtures) {
                     let start = test_fn.start_position();
                     out.push(Finding {
                         code: self.code(),
-                        message: grid_message(cases, &path),
+                        message: cases
+                            .map_or_else(|| unknown_grid_message(&hit), |n| grid_message(n, &hit)),
                         file: ctx.file.to_path_buf(),
                         line: start.row + 1,
                         column: start.column + 1,
-                        severity: Severity::Warning,
+                        severity,
                     });
                 }
             }
 
             for (name, node) in &test.fixture_params {
-                let Some(path) =
-                    graph.costly_path(std::slice::from_ref(name), &cfg.costly_fixtures)
+                let Some(hit) = graph.costly_path(std::slice::from_ref(name), &cfg.costly_fixtures)
                 else {
                     continue;
                 };
@@ -139,7 +153,7 @@ impl Rule for CostlyGridRule {
                     let start = node.start_position();
                     out.push(Finding {
                         code: self.code(),
-                        message: raises_message(name, &path),
+                        message: raises_message(name, &hit.path),
                         file: ctx.file.to_path_buf(),
                         line: start.row + 1,
                         column: start.column + 1,
@@ -315,18 +329,23 @@ struct Step<'a, 'n> {
     def: Option<Located<'a>>,
 }
 
-impl Step<'_, '_> {
-    fn may_run_per_test(&self) -> bool {
-        // A fixture we cannot see (a plugin's, an imported one) has no
-        // readable scope, so it cannot prove its setup is shared.
-        self.def.map_or(true, |l| l.def.scope.may_run_per_test())
-    }
+/// A chain from the test to a costly fixture whose setup can repeat per
+/// case.
+struct CostlyHit {
+    /// Names from the first request to the costly fixture inclusive.
+    path: Vec<String>,
+    /// The costly fixture is plainly function-scoped (no `params=`, not
+    /// parametrized by the test), so a wider scope is a possible fix.
+    widen: bool,
 }
 
 /// The fixture graph as one test sees it.
 struct Graph<'a, 'o> {
     resolver: &'a Resolver<'a>,
+    /// Names the test gives values directly: not fixtures in its chain.
     overridden: &'o HashSet<String>,
+    /// Every name a `parametrize` mark of the test names.
+    parametrized: &'o HashSet<String>,
 }
 
 impl<'a> Graph<'a, '_> {
@@ -370,34 +389,71 @@ impl<'a> Graph<'a, '_> {
         out
     }
 
-    /// The shortest chain from `requests` to a costly fixture along which
-    /// setup can repeat per case, as names from the first request to the
-    /// costly fixture inclusive.
-    fn costly_path(&self, requests: &[String], costly: &HashSet<String>) -> Option<Vec<String>> {
+    /// Is this fixture parametrized for the test — its own `params=`, or
+    /// named by one of the test's `parametrize` marks (`indirect`)?
+    fn is_parametrized(&self, step: Step<'a, '_>) -> bool {
+        self.parametrized.contains(step.name)
+            || step.def.is_some_and(|l| l.def.params != FixtureParams::None)
+    }
+
+    /// Can the costly fixture `step`'s own setup run once per case?
+    ///
+    /// `Some(widen)` when it can: it is function-scoped, its scope cannot
+    /// be read (or its definition is not visible), or it — or a fixture it
+    /// depends on — is parametrized, so pytest builds one instance per
+    /// parameter whatever its scope. `None` when its setup is shared.
+    /// Function-scoped wrappers between the test and it do not count:
+    /// they re-run only their own body.
+    fn costly_per_case(&self, step: Step<'a, '_>) -> Option<bool> {
+        let Some(located) = step.def else {
+            return Some(false);
+        };
+        let parametrized = self.is_parametrized(step)
+            || self.closure_of(step).into_iter().any(|dep| self.is_parametrized(dep));
+        match located.def.scope {
+            FixtureScope::Function => Some(!parametrized),
+            FixtureScope::Dynamic => Some(false),
+            _ => parametrized.then_some(false),
+        }
+    }
+
+    /// The fixtures `step` depends on, transitively (not itself).
+    fn closure_of(&self, step: Step<'a, '_>) -> Vec<Step<'a, 'a>> {
+        let mut seen: HashSet<(&str, Option<usize>)> = HashSet::new();
+        let mut out = Vec::new();
+        let mut queue: VecDeque<Step<'a, 'a>> = self.deps(step).into();
+        while let Some(dep) = queue.pop_front() {
+            if !seen.insert((dep.name, dep.def.map(|l| l.layer))) {
+                continue;
+            }
+            out.push(dep);
+            queue.extend(self.deps(dep));
+        }
+        out
+    }
+
+    /// The shortest chain from `requests` to a costly fixture whose own
+    /// setup can run per case ([`Self::costly_per_case`]).
+    fn costly_path(&self, requests: &[String], costly: &HashSet<String>) -> Option<CostlyHit> {
         let mut parents: HashMap<PathKey<'_>, Option<PathKey<'_>>> = HashMap::new();
-        let mut queue: VecDeque<(Step<'a, '_>, bool)> = VecDeque::new();
+        let mut queue: VecDeque<Step<'a, '_>> = VecDeque::new();
         for r in requests {
             let step = self.resolve(r, None);
-            let per_case = step.may_run_per_test();
-            let key = (step.name, step.def.map(|l| l.layer), per_case);
-            if parents.insert(key, None).is_none() {
-                queue.push_back((step, per_case));
+            if parents.insert(key_of(step), None).is_none() {
+                queue.push_back(step);
             }
         }
-        while let Some((step, per_case)) = queue.pop_front() {
-            let key = (step.name, step.def.map(|l| l.layer), per_case);
+        while let Some(step) = queue.pop_front() {
             if costly.contains(step.name) {
-                if per_case {
-                    return Some(unwind(&parents, key));
+                if let Some(widen) = self.costly_per_case(step) {
+                    return Some(CostlyHit { path: unwind(&parents, key_of(step)), widen });
                 }
                 continue;
             }
             for dep in self.deps(step) {
-                let dep_per_case = per_case || dep.may_run_per_test();
-                let dep_key = (dep.name, dep.def.map(|l| l.layer), dep_per_case);
-                if let Entry::Vacant(e) = parents.entry(dep_key) {
-                    e.insert(Some(key));
-                    queue.push_back((dep, dep_per_case));
+                if let Entry::Vacant(e) = parents.entry(key_of(dep)) {
+                    e.insert(Some(key_of(step)));
+                    queue.push_back(dep);
                 }
             }
         }
@@ -405,7 +461,11 @@ impl<'a> Graph<'a, '_> {
     }
 }
 
-type PathKey<'k> = (&'k str, Option<usize>, bool);
+type PathKey<'k> = (&'k str, Option<usize>);
+
+fn key_of<'k>(step: Step<'_, 'k>) -> PathKey<'k> {
+    (step.name, step.def.map(|l| l.layer))
+}
 
 fn unwind<'k>(
     parents: &HashMap<PathKey<'k>, Option<PathKey<'k>>>,
@@ -420,20 +480,37 @@ fn unwind<'k>(
     path
 }
 
-/// `"64 cases reach costly fixture postgres_server via seeded_db → session"`,
-/// or `"64 cases each set up costly fixture page"` when the test (or an
-/// autouse fixture) requests it with nothing in between.
-fn grid_message(cases: u64, path: &[String]) -> String {
+/// `"… reach costly fixture X via a → b"` or `"… set up costly fixture X"`.
+fn chain_phrase(path: &[String]) -> String {
     let (costly, via) = path.split_last().map_or(("?", &[][..]), |(c, v)| (c.as_str(), v));
-    let mut msg = if via.is_empty() {
-        format!("{cases} cases each set up costly fixture {costly}")
+    if via.is_empty() {
+        format!("each set up costly fixture {costly}")
     } else {
-        format!("{cases} cases reach costly fixture {costly} via {}", via.join(" → "))
-    };
+        format!("reach costly fixture {costly} via {}", via.join(" → "))
+    }
+}
+
+/// `"64 cases reach costly fixture seeded_db via …; <advice>"`.
+fn grid_message(cases: u64, hit: &CostlyHit) -> String {
+    let mut msg = format!("{cases} cases {}", chain_phrase(&hit.path));
     msg.push_str(
         "; test the rule as a plain function and keep one wiring case on the costly fixture",
     );
+    if hit.widen {
+        if let Some(costly) = hit.path.last() {
+            let _ = write!(msg, ", or give {costly} a wider scope");
+        }
+    }
     msg
+}
+
+/// The note for a test that reaches a per-case costly fixture through a
+/// grid whose size cannot be read.
+fn unknown_grid_message(hit: &CostlyHit) -> String {
+    format!(
+        "unknown grid size: the test's cases {} but zorilla cannot count them statically",
+        chain_phrase(&hit.path)
+    )
 }
 
 fn raises_message(param: &str, path: &[String]) -> String {
@@ -447,12 +524,15 @@ fn raises_message(param: &str, path: &[String]) -> String {
         let _ = write!(msg, " via {}", path[1..path.len() - 1].join(" → "));
     }
     msg.push_str(if path.len() <= 1 { " is" } else { " but is" });
-    msg.push_str(" only passed into a call expected to raise; pass a stub and drop the fixture");
+    msg.push_str(
+        " only passed into a constructor expected to raise; pass a stub and drop the fixture",
+    );
     msg
 }
 
-/// Is every use of `name` in `body` an argument to a call inside the
-/// body of a `with pytest.raises(...)` block, with at least one use?
+/// Is every use of `name` in `body` an argument to a constructor call
+/// ([`is_constructor_call`]) inside the body of a `with pytest.raises(...)`
+/// block, with at least one use?
 fn only_passed_into_raises(body: Node<'_>, name: &str, source: &str) -> bool {
     let mut uses = 0usize;
     let all_ok = walk_descendants(body, |node| {
@@ -473,8 +553,11 @@ fn only_passed_into_raises(body: Node<'_>, name: &str, source: &str) -> bool {
         uses += 1;
         let arg_list =
             if parent.kind() == "keyword_argument" { parent.parent() } else { Some(parent) };
-        let as_argument = arg_list.is_some_and(|a| a.kind() == "argument_list");
-        if as_argument && inside_raises_block(node, body, source) {
+        let into_constructor = arg_list
+            .filter(|a| a.kind() == "argument_list")
+            .and_then(|a| a.parent())
+            .is_some_and(|call| is_constructor_call(call, source));
+        if into_constructor && inside_raises_block(node, body, source) {
             ControlFlow::Continue(())
         } else {
             ControlFlow::Break(())
@@ -482,6 +565,34 @@ fn only_passed_into_raises(body: Node<'_>, name: &str, source: &str) -> bool {
     })
     .is_continue();
     all_ok && uses > 0
+}
+
+/// Does `call` build an object: `Repo(...)`, `models.Repo(...)`,
+/// `Repo.from_session(...)`, `cls(...)` or `cls.build(...)`?
+///
+/// The raises check only trusts this shape. A constructor that rejects
+/// its arguments raises before it touches the fixture; a function or
+/// method handed a connection may raise *through* it (a query timeout),
+/// and then the fixture is the point of the test.
+fn is_constructor_call(call: Node<'_>, source: &str) -> bool {
+    let Some(func) = call.child_by_field_name("function") else {
+        return false;
+    };
+    let class_like = |n: Node<'_>| {
+        n.utf8_text(source.as_bytes())
+            .is_ok_and(|t| t == "cls" || t.starts_with(|c: char| c.is_ascii_uppercase()))
+    };
+    match func.kind() {
+        "identifier" => class_like(func),
+        "attribute" => {
+            func.child_by_field_name("attribute").is_some_and(class_like)
+                || func
+                    .child_by_field_name("object")
+                    .filter(|o| o.kind() == "identifier")
+                    .is_some_and(class_like)
+        }
+        _ => false,
+    }
 }
 
 /// Is `node` in the body (not the header) of a `with` whose item is a
@@ -568,42 +679,95 @@ def seeded_db(session):
     return session
 ";
 
-    #[test]
-    fn flags_a_grid_over_a_same_module_chain_with_count_and_chain() {
-        let src = format!(
-            "{CHAIN}
+    fn grid(costly_fixture_request: &str, extra: &str) -> String {
+        format!(
+            "{CHAIN}{extra}
 KINDS = [\"a\", \"b\", \"c\", \"d\"]
 
 @pytest.mark.parametrize(\"kind\", KINDS)
 @pytest.mark.parametrize(\"held\", [1, 2, 3, 4])
 @pytest.mark.parametrize(\"wanted\", (1, 2, 3, 4))
-def test_grid(seeded_db, kind, held, wanted):
-    assert seeded_db
+def test_grid({costly_fixture_request}, kind, held, wanted):
+    pass
 "
-        );
-        let out = run(&src, &["postgres_server"]);
+        )
+    }
+
+    fn findings(out: &[Finding]) -> Vec<&Finding> {
+        out.iter().filter(|f| f.severity != Severity::Note).collect()
+    }
+
+    fn notes(out: &[Finding]) -> Vec<&Finding> {
+        out.iter().filter(|f| f.severity == Severity::Note).collect()
+    }
+
+    #[test]
+    fn flags_a_grid_over_a_function_scoped_costly_fixture_and_suggests_a_wider_scope() {
+        let out = run(&grid("seeded_db", ""), &["seeded_db"]);
         assert_eq!(out.len(), 1, "{out:?}");
-        assert!(
-            out[0].message.starts_with(
-                "64 cases reach costly fixture postgres_server via seeded_db → session → database_url"
-            ),
-            "{}",
-            out[0].message
+        assert_eq!(
+            out[0].message,
+            "64 cases each set up costly fixture seeded_db; test the rule as a plain function \
+             and keep one wiring case on the costly fixture, or give seeded_db a wider scope"
         );
+        assert_eq!(out[0].severity, Severity::Warning);
         assert_eq!(out[0].line, 24, "points at the def line");
     }
 
     #[test]
-    fn silent_without_costly_fixtures_configured() {
-        let src = format!(
-            "{CHAIN}
-@pytest.mark.parametrize(\"a\", list(range(100)))
-@pytest.mark.parametrize(\"b\", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-def test_grid(seeded_db, a, b):
-    pass
-"
+    fn names_the_chain_down_to_a_deeper_costly_fixture() {
+        let out = run(&grid("seeded_db", ""), &["session"]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0].message.starts_with("64 cases reach costly fixture session via seeded_db;"),
+            "{}",
+            out[0].message
         );
-        assert!(run(&src, &[]).is_empty());
+    }
+
+    #[test]
+    fn session_scoped_costly_fixture_behind_function_scoped_wrappers_is_not_flagged() {
+        // The wrappers re-run per case, but postgres_server is set up once
+        // per session: the grid does not repeat the costly setup.
+        assert!(run(&grid("seeded_db", ""), &["postgres_server"]).is_empty());
+        assert!(run(&grid("database_url", ""), &["postgres_server"]).is_empty());
+    }
+
+    #[test]
+    fn shared_costly_fixture_counts_when_parametrized_or_fed_by_params() {
+        // Own params: one instance per param, whatever the scope.
+        let own = grid(
+            "pg",
+            "
+@pytest.fixture(scope=\"session\", params=[\"14\", \"16\"])
+def pg(request):
+    return request.param
+",
+        );
+        let out = run(&own, &["pg"]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].message.starts_with("128 cases each set up costly fixture pg;"));
+        assert!(!out[0].message.contains("wider scope"), "{}", out[0].message);
+
+        // A dependency with params re-creates it per param too.
+        let dep = grid(
+            "pg",
+            "
+@pytest.fixture(scope=\"session\", params=[\"14\", \"16\"])
+def version(request):
+    return request.param
+
+@pytest.fixture(scope=\"session\")
+def pg(version):
+    return version
+",
+        );
+        assert_eq!(run(&dep, &["pg"]).len(), 1);
+    }
+
+    #[test]
+    fn silent_without_costly_fixtures_configured() {
+        assert!(run(&grid("seeded_db", ""), &[]).is_empty());
     }
 
     #[test]
@@ -616,7 +780,7 @@ def test_grid(seeded_db, a, b):
     pass
 "
         );
-        assert!(run(&src, &["postgres_server"]).is_empty());
+        assert!(run(&src, &["seeded_db"]).is_empty());
     }
 
     #[test]
@@ -630,8 +794,8 @@ def test_grid(seeded_db, session, b, c):
 "
         );
         // `session` is given a value directly, so seeded_db's dependency
-        // on the session fixture is cut: postgres is never reached.
-        assert!(run(&src, &["postgres_server"]).is_empty());
+        // on the session fixture is cut.
+        assert!(run(&src, &["session"]).is_empty());
         let reached = run(&src, &["seeded_db"]);
         assert_eq!(reached.len(), 1);
         assert!(reached[0].message.starts_with("9 cases each set up costly fixture seeded_db;"));
@@ -647,7 +811,7 @@ def test_grid(seeded_db, c):
     pass
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["seeded_db"]);
         assert_eq!(out.len(), 1);
         assert!(out[0].message.starts_with("9 cases"));
     }
@@ -668,21 +832,20 @@ def test_grid(flavoured_db, c):
     pass
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["session"]);
         assert_eq!(out.len(), 1);
         assert!(
-            out[0].message.starts_with(
-                "9 cases reach costly fixture postgres_server \
-                 via flavoured_db → seeded_db → session → database_url;"
-            ),
+            out[0]
+                .message
+                .starts_with("9 cases reach costly fixture session via flavoured_db → seeded_db;"),
             "{}",
             out[0].message
         );
     }
 
     #[test]
-    fn unresolvable_argvalues_make_the_count_unknown() {
-        for values in ["IMPORTED", "[x for x in range(20)]", "make_cases()", "[*A, 1]"] {
+    fn unresolvable_argvalues_give_a_note_not_a_finding() {
+        for values in ["IMPORTED", "[x for x in A if x]", "make_cases()", "[*A, 1]"] {
             let src = format!(
                 "{CHAIN}
 from cases import IMPORTED
@@ -693,7 +856,58 @@ def test_grid(seeded_db, a, b):
     pass
 "
             );
-            assert!(run(&src, &["postgres_server"]).is_empty(), "{values} must not count");
+            let out = run(&src, &["seeded_db"]);
+            assert!(findings(&out).is_empty(), "{values} must not count");
+            let notes = notes(&out);
+            assert_eq!(notes.len(), 1, "{values}: {out:?}");
+            assert_eq!(
+                notes[0].message,
+                "unknown grid size: the test's cases each set up costly fixture seeded_db \
+                 but zorilla cannot count them statically"
+            );
+        }
+    }
+
+    #[test]
+    fn no_note_without_a_per_case_costly_fixture() {
+        let src = format!(
+            "{CHAIN}
+@pytest.mark.parametrize(\"a\", make_cases())
+def test_grid(database_url, a):
+    pass
+"
+        );
+        assert!(run(&src, &["seeded_db", "postgres_server"]).is_empty());
+    }
+
+    #[test]
+    fn countable_shapes_beyond_literals_are_counted() {
+        for (values, cases) in [
+            ("list(KINDS)", 36),
+            ("sorted(KINDS)", 36),
+            ("[k.upper() for k in KINDS]", 36),
+            ("[(k, n) for k in KINDS for n in (1, 2)]", 72),
+            ("BY_NAME.values()", 27),
+            ("list(BY_NAME.items())", 27),
+        ] {
+            let src = format!(
+                "{CHAIN}
+KINDS = (\"a\", \"b\", \"c\", \"d\")
+BY_NAME = {{\"x\": 1, \"y\": 2, \"z\": 3}}
+
+@pytest.mark.parametrize(\"a\", {values})
+@pytest.mark.parametrize(\"b\", [1, 2, 3, 4, 5, 6, 7, 8, 9])
+def test_grid(seeded_db, a, b):
+    pass
+"
+            );
+            let out = run(&src, &["seeded_db"]);
+            assert_eq!(out.len(), 1, "{values}: {out:?}");
+            assert!(
+                out[0].message.starts_with(&format!("{cases} cases ")),
+                "{values}: {}",
+                out[0].message
+            );
         }
     }
 
@@ -710,7 +924,9 @@ def test_grid(seeded_db, a, b):
     pass
 "
         );
-        assert!(run(&src, &["postgres_server"]).is_empty());
+        let out = run(&src, &["seeded_db"]);
+        assert!(findings(&out).is_empty());
+        assert_eq!(notes(&out).len(), 1);
     }
 
     #[test]
@@ -728,22 +944,9 @@ class TestGrid:
         pass
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["seeded_db"]);
         assert_eq!(out.len(), 1);
         assert!(out[0].message.starts_with("12 cases"), "{}", out[0].message);
-    }
-
-    #[test]
-    fn session_only_chain_is_not_flagged() {
-        let src = format!(
-            "{CHAIN}
-@pytest.mark.parametrize(\"a\", [1, 2, 3])
-@pytest.mark.parametrize(\"b\", [1, 2, 3])
-def test_grid(database_url, a, b):
-    pass
-"
-        );
-        assert!(run(&src, &["postgres_server"]).is_empty());
     }
 
     #[test]
@@ -757,9 +960,9 @@ def test_grid(a, b):
     pass
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["session"]);
         assert_eq!(out.len(), 1);
-        assert!(out[0].message.contains("via seeded_db → session → database_url"));
+        assert!(out[0].message.contains("reach costly fixture session via seeded_db;"));
 
         let auto = format!(
             "{CHAIN}
@@ -773,9 +976,60 @@ def test_grid(a, b):
     pass
 "
         );
-        let out = run(&auto, &["postgres_server"]);
+        let out = run(&auto, &["seeded_db"]);
         assert_eq!(out.len(), 1);
-        assert!(out[0].message.contains("via clean → seeded_db"), "{}", out[0].message);
+        assert!(out[0].message.contains("seeded_db via clean;"), "{}", out[0].message);
+    }
+
+    #[test]
+    fn getfixturevalue_dispatch_over_string_params_is_followed() {
+        let src = "\
+import pytest
+
+@pytest.fixture
+def redis_backend():
+    yield 1
+
+@pytest.fixture
+def memory_backend():
+    yield 1
+
+@pytest.fixture(params=[\"memory_backend\", pytest.param(\"redis_backend\", marks=pytest.mark.slow)])
+def backend(request):
+    return request.getfixturevalue(request.param)
+
+@pytest.mark.parametrize(\"a\", [1, 2, 3, 4, 5])
+def test_channels(backend, a):
+    pass
+";
+        let out = run(src, &["redis_backend"]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0].message.starts_with("10 cases reach costly fixture redis_backend via backend;"),
+            "{}",
+            out[0].message
+        );
+
+        let literal = "\
+import pytest
+
+@pytest.fixture
+def pg():
+    yield 1
+
+@pytest.fixture
+def store(request):
+    return request.getfixturevalue(\"pg\")
+
+@pytest.mark.parametrize(\"a\", list(range(9)))
+@pytest.mark.parametrize(\"b\", [1, 2, 3, 4, 5, 6, 7, 8, 9])
+def test_store(store, a, b):
+    pass
+";
+        // `list(range(9))` is uncountable, so this is a note via store.
+        let out = run(literal, &["pg"]);
+        assert_eq!(notes(&out).len(), 1, "{out:?}");
+        assert!(out[0].message.contains("reach costly fixture pg via store"));
     }
 
     #[test]
@@ -789,27 +1043,37 @@ def test_page(page, a, b):
         let out = run(src, &["page"]);
         assert_eq!(out.len(), 1);
         assert!(out[0].message.starts_with("9 cases each set up costly fixture page;"));
+        assert!(!out[0].message.contains("wider scope"), "scope unknown: no scope advice");
     }
 
     #[test]
-    fn raises_only_fixture_is_flagged_at_the_parameter() {
+    fn raises_only_fixture_passed_into_a_constructor_is_flagged_at_the_parameter() {
         let src = format!(
             "{CHAIN}
 @pytest.mark.parametrize(\"bad\", [1, 2])
-async def test_rejects(session, bad):
+async def test_rejects(seeded_db, bad):
     with pytest.raises(ValueError):
-        Repo(session, limit=bad)
+        Repo(seeded_db, limit=bad)
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["session"]);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(
             out[0].message,
-            "fixture session reaches costly fixture postgres_server via database_url but is \
-             only passed into a call expected to raise; pass a stub and drop the fixture"
+            "fixture seeded_db reaches costly fixture session but is only passed into a \
+             constructor expected to raise; pass a stub and drop the fixture"
         );
-        assert_eq!(out[0].line, 20);
-        assert_eq!(out[0].column, 24);
+        assert_eq!((out[0].line, out[0].column), (20, 24));
+    }
+
+    #[test]
+    fn raises_check_accepts_class_methods_and_cls() {
+        for call in ["models.Repo(seeded_db)", "Repo.from_session(seeded_db)", "cls(seeded_db)"] {
+            let src = format!(
+                "{CHAIN}\ndef test_rejects(seeded_db):\n    with pytest.raises(ValueError):\n        {call}\n"
+            );
+            assert_eq!(run(&src, &["seeded_db"]).len(), 1, "{call}");
+        }
     }
 
     #[test]
@@ -818,37 +1082,41 @@ async def test_rejects(session, bad):
             "def test_rejects(page):\n    with pytest.raises(ValueError):\n        Repo(page)\n";
         let out = run(src, &["page"]);
         assert_eq!(out.len(), 1);
-        assert!(out[0]
-            .message
-            .starts_with("costly fixture page is only passed into a call expected to raise;"));
+        assert!(out[0].message.starts_with(
+            "costly fixture page is only passed into a constructor expected to raise;"
+        ));
     }
 
     #[test]
     fn raises_check_handles_as_targets_nested_withs_and_typed_parameters() {
         let src = format!(
             "{CHAIN}
-def test_rejects(session: Session):
+def test_rejects(seeded_db: Session):
     with pytest.raises(ValueError) as excinfo:
         with open(\"x\"):
-            Repo(session)
+            Repo(seeded_db)
 "
         );
-        let out = run(&src, &["postgres_server"]);
+        let out = run(&src, &["seeded_db"]);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!((out[0].line, out[0].column), (19, 18));
     }
 
     #[test]
-    fn raises_check_ignores_fixtures_used_elsewhere() {
+    fn raises_check_ignores_fixtures_used_elsewhere_or_passed_to_functions() {
         for body in [
-            "    with pytest.raises(ValueError):\n        Repo(session)\n    session.rollback()\n",
-            "    with pytest.raises(ValueError):\n        await session\n",
-            "    Repo(session)\n",
-            "    with pytest.raises(ValueError):\n        x = session\n",
+            "    with pytest.raises(ValueError):\n        Repo(seeded_db)\n    seeded_db.rollback()\n",
+            "    with pytest.raises(ValueError):\n        await seeded_db\n",
+            "    Repo(seeded_db)\n",
+            "    with pytest.raises(ValueError):\n        x = seeded_db\n",
             "    pass\n",
+            // The engine may raise through the connection (a timeout):
+            // the fixture is what the test exercises.
+            "    with pytest.raises(SqlTimeoutError):\n        execute_bounded(seeded_db, sql)\n",
+            "    with pytest.raises(Error):\n        repo.save(seeded_db)\n",
         ] {
-            let src = format!("{CHAIN}\nasync def test_rejects(session):\n{body}");
-            assert!(run(&src, &["postgres_server"]).is_empty(), "body:\n{body}");
+            let src = format!("{CHAIN}\nasync def test_rejects(seeded_db):\n{body}");
+            assert!(run(&src, &["seeded_db"]).is_empty(), "body:\n{body}");
         }
     }
 }

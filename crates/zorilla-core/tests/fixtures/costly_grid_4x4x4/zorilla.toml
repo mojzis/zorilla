@@ -3,4 +3,7 @@
 # db/permissions/test_permissions.py.
 [rules.ZR009]
 enabled = true
-costly_fixtures = ["postgres_server"]
+# Name the fixture whose setup repeats per case: seeded_db seeds a
+# database for every test. postgres_server is session-scoped, so it is
+# set up once however large the grid is.
+costly_fixtures = ["seeded_db"]

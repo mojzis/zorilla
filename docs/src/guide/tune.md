@@ -40,7 +40,7 @@ exclude = ["**/fixtures/**"]
 | `ZR005.extra_client_receivers` | `[]` | a test-client fixture named `viewer` has its routes flagged |
 | `ZR006.max_patches` | `3` | stacked `@patch` decorators are irreducible in this suite |
 | `ZR008.max_patches` | `3` | the same, for `with patch(...)` context managers |
-| `ZR009.costly_fixtures` | `[]` | you turn ZR009 on: name the fixtures that build a database, browser, container |
+| `ZR009.costly_fixtures` | `[]` | you turn ZR009 on: name fixtures whose setup is costly per case (`seeded_db`) |
 | `ZR009.max_costly_cases` | `8` | a grid over a costly fixture is irreducible in this suite |
 
 ```toml

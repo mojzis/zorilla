@@ -1,10 +1,10 @@
 """Shared 4 x 4 x 4 example from mojzis/zorilla#71.
 
 Both tests expand to 64 cases (three stacked parametrize decorators of
-four values each). Only the first reaches the costly fixture
-`postgres_server`, through seeded_db -> session -> database_url, and the
-chain is function-scoped at seeded_db and session, so every case seeds a
-database. ZR009 flags it; the second test is plain logic and is not.
+four values each). Only the first requests `seeded_db`, a function-scoped
+fixture that seeds a database for every case (via session -> database_url
+-> postgres_server). ZR009, configured with costly_fixtures = ["seeded_db"],
+flags it; the second test is plain logic and is not.
 """
 
 import pytest
