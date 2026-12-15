@@ -126,10 +126,7 @@ fn lint_one_file(
 
     let mut out = Vec::new();
     for rule in registry {
-        if rule_config.disabled.contains(rule.code()) {
-            continue;
-        }
-        if !rule.default_enabled() {
+        if !rule_config.is_enabled(*rule) {
             continue;
         }
         // File-scope `# zorilla: ignore-file[CODE]` (and the bare

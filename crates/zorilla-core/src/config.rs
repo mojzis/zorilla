@@ -160,6 +160,10 @@ pub struct RuleConfig {
     /// Rule codes explicitly disabled via `[tool.zorilla.rules.ZR00X]
     /// enabled = false`.
     pub disabled: HashSet<&'static str>,
+    /// Rule codes explicitly enabled via `[tool.zorilla.rules.ZR00X]
+    /// enabled = true`. Only matters for rules that are off by default
+    /// ([`crate::rules::Rule::default_enabled`] is `false`).
+    pub enabled: HashSet<&'static str>,
     /// Knobs for ZR003.
     pub zr003: Zr003Config,
     /// Knobs for ZR004.
@@ -170,6 +174,23 @@ pub struct RuleConfig {
     pub zr006: Zr006Config,
     /// Knobs for ZR008.
     pub zr008: Zr008Config,
+}
+
+impl RuleConfig {
+    /// Does `rule` run under this configuration?
+    ///
+    /// An explicit `enabled = false` wins, then an explicit
+    /// `enabled = true`, then the rule's own default. The engine and the
+    /// fixture harness both go through here, so an off-by-default rule is
+    /// switched on in exactly one way.
+    #[must_use]
+    pub fn is_enabled(&self, rule: &dyn crate::rules::Rule) -> bool {
+        let code = rule.code();
+        if self.disabled.contains(code) {
+            return false;
+        }
+        self.enabled.contains(code) || rule.default_enabled()
+    }
 }
 
 /// Typed knobs for `ZR003 no-assertion`.
@@ -464,30 +485,28 @@ impl Config {
     /// engine + rules consume.
     #[must_use]
     pub fn rule_config(&self) -> RuleConfig {
+        let toggles: [(&'static str, Option<bool>); 8] = [
+            ("ZR001", self.rules.zr001.enabled),
+            ("ZR002", self.rules.zr002.enabled),
+            ("ZR003", self.rules.zr003.enabled),
+            ("ZR004", self.rules.zr004.enabled),
+            ("ZR005", self.rules.zr005.enabled),
+            ("ZR006", self.rules.zr006.enabled),
+            ("ZR007", self.rules.zr007.enabled),
+            ("ZR008", self.rules.zr008.enabled),
+        ];
         let mut disabled = HashSet::new();
-        if self.rules.zr001.enabled == Some(false) {
-            disabled.insert("ZR001");
-        }
-        if self.rules.zr002.enabled == Some(false) {
-            disabled.insert("ZR002");
-        }
-        if self.rules.zr003.enabled == Some(false) {
-            disabled.insert("ZR003");
-        }
-        if self.rules.zr004.enabled == Some(false) {
-            disabled.insert("ZR004");
-        }
-        if self.rules.zr005.enabled == Some(false) {
-            disabled.insert("ZR005");
-        }
-        if self.rules.zr006.enabled == Some(false) {
-            disabled.insert("ZR006");
-        }
-        if self.rules.zr007.enabled == Some(false) {
-            disabled.insert("ZR007");
-        }
-        if self.rules.zr008.enabled == Some(false) {
-            disabled.insert("ZR008");
+        let mut enabled = HashSet::new();
+        for (code, toggle) in toggles {
+            match toggle {
+                Some(false) => {
+                    disabled.insert(code);
+                }
+                Some(true) => {
+                    enabled.insert(code);
+                }
+                None => {}
+            }
         }
 
         let mut helpers = Zr003Config::default().helpers;
@@ -529,6 +548,7 @@ impl Config {
 
         RuleConfig {
             disabled,
+            enabled,
             zr003: Zr003Config { helpers },
             zr004: Zr004Config { max_asserts },
             zr005: Zr005Config { allowed_prefixes, pure_callees, client_receivers },
@@ -838,6 +858,59 @@ include = [\"root/**/*.py\"]\n",
         assert!(rc.disabled.contains("ZR003"));
         assert!(rc.disabled.contains("ZR008"));
         assert!(!rc.disabled.contains("ZR002"));
+    }
+
+    #[test]
+    fn rule_config_records_explicitly_enabled_rules() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("zorilla.toml"),
+            "[rules.ZR002]\nenabled = true\n[rules.ZR003]\nenabled = false\n",
+        )
+        .unwrap();
+        let rc = Config::discover(tmp.path()).unwrap().rule_config();
+        assert!(rc.enabled.contains("ZR002"));
+        assert!(!rc.enabled.contains("ZR003"));
+        assert!(rc.disabled.contains("ZR003"));
+        assert!(!rc.enabled.contains("ZR001"), "no table means no explicit toggle");
+    }
+
+    /// A rule that is off unless the config turns it on.
+    struct OffByDefault;
+
+    impl crate::rules::Rule for OffByDefault {
+        fn code(&self) -> &'static str {
+            "ZR002"
+        }
+        fn name(&self) -> &'static str {
+            "off-by-default"
+        }
+        fn default_enabled(&self) -> bool {
+            false
+        }
+        fn doc(&self) -> &'static str {
+            "# ZR002"
+        }
+        fn check(&self, _: &crate::rules::Context<'_>, _: &mut Vec<crate::Finding>) {}
+    }
+
+    #[test]
+    fn is_enabled_turns_on_an_off_by_default_rule_only_when_asked() {
+        let mut rc = RuleConfig::default();
+        assert!(!rc.is_enabled(&OffByDefault), "off by default stays off without config");
+        rc.enabled.insert("ZR002");
+        assert!(rc.is_enabled(&OffByDefault), "`enabled = true` switches it on");
+        rc.disabled.insert("ZR002");
+        assert!(!rc.is_enabled(&OffByDefault), "an explicit disable wins");
+    }
+
+    #[test]
+    fn is_enabled_keeps_default_on_rules_on_and_honours_disable() {
+        let rule = crate::rules::registry::find("ZR001").unwrap();
+        let mut rc = RuleConfig::default();
+        assert!(rc.is_enabled(rule));
+        rc.disabled.insert("ZR001");
+        assert!(!rc.is_enabled(rule));
     }
 
     #[test]
