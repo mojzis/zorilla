@@ -173,6 +173,7 @@ fn read_fixture(
         params: FixtureParams::None,
         line: func.start_position().row + 1,
     };
+    let mut params_node = None;
     for (key, value) in decorator_kwargs(decorator, source) {
         match key {
             "scope" => {
@@ -183,6 +184,7 @@ fn read_fixture(
             "params" => {
                 def.params = literal_len(value, source, consts)
                     .map_or(FixtureParams::Unknown, FixtureParams::Count);
+                params_node = Some(value);
             }
             "name" => {
                 if let Some(alias) = string_literal(value, source) {
@@ -192,7 +194,68 @@ fn read_fixture(
             _ => {}
         }
     }
+    for dep in getfixturevalue_deps(func, source, params_node) {
+        if !def.deps.contains(&dep) {
+            def.deps.push(dep);
+        }
+    }
     def
+}
+
+/// Fixtures a fixture body asks for by name through
+/// `request.getfixturevalue(...)`.
+///
+/// A literal `getfixturevalue("name")` requests `name`. The backend-matrix
+/// idiom `getfixturevalue(request.param)` requests every string in the
+/// fixture's literal `params=[...]` (plain strings or the first argument
+/// of `pytest.param("name", ...)`): each case gets one of them.
+fn getfixturevalue_deps(func: Node<'_>, source: &str, params: Option<Node<'_>>) -> Vec<String> {
+    let Some(body) = func.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let _ = crate::ast::walk_descendants::<()>(body, |node| {
+        if node.kind() == "call"
+            && crate::ast::call_final_name(node, source) == Some("getfixturevalue")
+        {
+            if let Some(arg) = call_positional_args(node).first().copied() {
+                if let Some(name) = string_literal(arg, source) {
+                    out.push(name.to_string());
+                } else if is_request_param(arg, source) {
+                    out.extend(params.map(|p| param_names(p, source)).unwrap_or_default());
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    out
+}
+
+/// `request.param`?
+fn is_request_param(node: Node<'_>, source: &str) -> bool {
+    chain_segments(node, source).is_some_and(|s| s == ["request", "param"])
+}
+
+/// The string elements of a literal `params=[...]`, reading
+/// `pytest.param("name", ...)` as `"name"`.
+fn param_names(params: Node<'_>, source: &str) -> Vec<String> {
+    if !matches!(params.kind(), "list" | "tuple") {
+        return Vec::new();
+    }
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter_map(|el| {
+            let el = if el.kind() == "call"
+                && crate::ast::call_final_name(el, source) == Some("param")
+            {
+                call_positional_args(el).first().copied()?
+            } else {
+                el
+            };
+            string_literal(el, source).map(str::to_string)
+        })
+        .collect()
 }
 
 /// `(keyword, value)` pairs of a decorator in call form; empty for the
@@ -252,8 +315,8 @@ pub fn parameter_names(func: Node<'_>, source: &str, skip_receiver: bool) -> Vec
     fixture_parameters(func, source, skip_receiver).into_iter().map(|(n, _)| n).collect()
 }
 
-/// Module-level names bound exactly once to a list or tuple literal,
-/// with that literal's length.
+/// Module-level names bound exactly once to a countable expression (see
+/// [`literal_len`]), with its length.
 ///
 /// A name assigned more than once, or to anything else, is recorded as
 /// unknown so a later rebinding cannot make a count wrong.
@@ -266,8 +329,7 @@ impl ModuleConstants {
     /// Read the top-level assignments of `module`.
     #[must_use]
     pub fn from_module(module: Node<'_>, source: &str) -> Self {
-        let mut lens: HashMap<String, Option<u64>> = HashMap::new();
-        let empty = Self::default();
+        let mut consts = Self::default();
         let mut cursor = module.walk();
         for stmt in module.named_children(&mut cursor) {
             if stmt.kind() != "expression_statement" {
@@ -289,13 +351,13 @@ impl ModuleConstants {
                 let Ok(name) = left.utf8_text(source.as_bytes()) else {
                     continue;
                 };
-                // Only literals count; a name defined from another name
-                // is not chased (it could be rebound before use).
-                let len = sequence_literal_len(right, source, &empty);
-                lens.entry(name.to_string()).and_modify(|v| *v = None).or_insert(len);
+                // Evaluated against the names bound so far, which is
+                // what Python sees at this point of the module.
+                let len = literal_len(right, source, &consts);
+                consts.lens.entry(name.to_string()).and_modify(|v| *v = None).or_insert(len);
             }
         }
-        Self { lens }
+        consts
     }
 
     fn get(&self, name: &str) -> Option<u64> {
@@ -303,21 +365,20 @@ impl ModuleConstants {
     }
 }
 
-/// The number of elements of `node` when it is a list or tuple literal,
-/// or a name in `consts` bound to one. `None` for anything else —
-/// comprehensions, calls, imported names, starred elements.
+/// The number of elements `node` yields, when that can be read statically.
+///
+/// Countable: list, tuple and dict literals without starred elements; a
+/// module-level name bound once to a countable expression; `.keys()`,
+/// `.values()` and `.items()` of a countable name or dict;
+/// `list(x)` / `tuple(x)` / `sorted(x)` of a countable `x`; and a list
+/// or generator comprehension with no `if` clause over countable
+/// iterables (nested `for` clauses multiply). Anything else — calls,
+/// imported names, filtered comprehensions — is `None`.
 #[must_use]
 pub fn literal_len(node: Node<'_>, source: &str, consts: &ModuleConstants) -> Option<u64> {
-    if node.kind() == "identifier" {
-        let name = node.utf8_text(source.as_bytes()).ok()?;
-        return consts.get(name);
-    }
-    sequence_literal_len(node, source, consts)
-}
-
-fn sequence_literal_len(node: Node<'_>, source: &str, consts: &ModuleConstants) -> Option<u64> {
     match node.kind() {
-        "list" | "tuple" | "expression_list" => {
+        "identifier" => consts.get(node.utf8_text(source.as_bytes()).ok()?),
+        "list" | "tuple" | "expression_list" | "dictionary" => {
             let mut cursor = node.walk();
             let mut n: u64 = 0;
             for child in node.named_children(&mut cursor) {
@@ -333,6 +394,55 @@ fn sequence_literal_len(node: Node<'_>, source: &str, consts: &ModuleConstants) 
             let mut cursor = node.walk();
             let inner = node.named_children(&mut cursor).find(|c| c.kind() != "comment")?;
             literal_len(inner, source, consts)
+        }
+        "list_comprehension" | "generator_expression" => {
+            let mut cursor = node.walk();
+            let mut n: u64 = 1;
+            for clause in node.named_children(&mut cursor) {
+                match clause.kind() {
+                    "if_clause" => return None,
+                    "for_in_clause" => {
+                        let iterable = clause.child_by_field_name("right")?;
+                        n = n.checked_mul(literal_len(iterable, source, consts)?)?;
+                    }
+                    _ => {}
+                }
+            }
+            Some(n)
+        }
+        "call" => call_len(node, source, consts),
+        _ => None,
+    }
+}
+
+fn call_len(call: Node<'_>, source: &str, consts: &ModuleConstants) -> Option<u64> {
+    let func = call.child_by_field_name("function")?;
+    let arguments = call.child_by_field_name("arguments")?;
+    // `list(x for x in A)` has a bare generator as its argument list.
+    let args = if arguments.kind() == "generator_expression" {
+        vec![arguments]
+    } else {
+        if !call_kwargs(call, source).is_empty() {
+            return None;
+        }
+        call_positional_args(call)
+    };
+    match func.kind() {
+        // `NAME.values()` and friends: the receiver's length.
+        "attribute" => {
+            let method =
+                func.child_by_field_name("attribute")?.utf8_text(source.as_bytes()).ok()?;
+            if !args.is_empty() || !matches!(method, "keys" | "values" | "items") {
+                return None;
+            }
+            literal_len(func.child_by_field_name("object")?, source, consts)
+        }
+        "identifier" => {
+            let name = func.utf8_text(source.as_bytes()).ok()?;
+            match (name, args.as_slice()) {
+                ("list" | "tuple" | "sorted", [arg]) => literal_len(*arg, source, consts),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -631,6 +741,28 @@ def not_a_fixture(x):
         assert!(l.get("_client_fixture").is_none());
         assert!(l.get("not_a_fixture").is_none());
         assert_eq!(l.defs().len(), 4);
+    }
+
+    #[test]
+    fn getfixturevalue_calls_become_dependencies() {
+        let l = layer(
+            "\
+@pytest.fixture(params=[\"memory\", pytest.param(\"redis\", id=\"r\"), 3])
+def backend(request, tmp_path):
+    return request.getfixturevalue(request.param)
+
+@pytest.fixture
+def store(request):
+    return request.getfixturevalue(\"pg\")
+
+@pytest.fixture
+def other(request):
+    return request.getfixturevalue(request.param)
+",
+        );
+        assert_eq!(l.get("backend").unwrap().deps, vec!["request", "tmp_path", "memory", "redis"]);
+        assert_eq!(l.get("store").unwrap().deps, vec!["request", "pg"]);
+        assert_eq!(l.get("other").unwrap().deps, vec!["request"], "no params, nothing to follow");
     }
 
     #[test]
