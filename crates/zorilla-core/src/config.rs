@@ -14,7 +14,8 @@
 //! Rule-specific config shapes defined so far: [`Zr003Config`] (assertion
 //! helpers), [`Zr004Config`] (`max_asserts`), [`Zr005Config`]
 //! (`allowed_prefixes`, `extra_pure_callees`, `extra_client_receivers`), [`Zr006Config`] (`max_patches`), and
-//! [`Zr008Config`] (`max_patches` for context-manager patches). Future
+//! [`Zr008Config`] (`max_patches` for context-manager patches) and
+//! [`Zr009Config`] (`costly_fixtures`, `max_costly_cases`). Future
 //! phases add more.
 
 use std::collections::HashSet;
@@ -37,6 +38,10 @@ pub const DEFAULT_ZR006_MAX_PATCHES: usize = 3;
 
 /// Default `ZR008.max_patches` — anything strictly greater fires the rule.
 pub const DEFAULT_ZR008_MAX_PATCHES: usize = 3;
+
+/// Default `ZR009.max_costly_cases` — a grid of strictly more cases over a
+/// costly fixture fires the rule.
+pub const DEFAULT_ZR009_MAX_COSTLY_CASES: u64 = 8;
 
 /// Built-in assertion-helper names for ZR003.
 ///
@@ -174,6 +179,8 @@ pub struct RuleConfig {
     pub zr006: Zr006Config,
     /// Knobs for ZR008.
     pub zr008: Zr008Config,
+    /// Knobs for ZR009.
+    pub zr009: Zr009Config,
 }
 
 impl RuleConfig {
@@ -286,6 +293,24 @@ impl Default for Zr008Config {
     }
 }
 
+/// Typed knobs for `ZR009 costly-grid`.
+#[derive(Debug, Clone)]
+pub struct Zr009Config {
+    /// Fixture names that are expensive to set up (a database server, a
+    /// browser). Empty means the rule has nothing to look for and stays
+    /// silent even when enabled.
+    pub costly_fixtures: HashSet<String>,
+    /// Largest parametrize grid allowed over a costly fixture. The grid
+    /// check fires when `cases > max_costly_cases`.
+    pub max_costly_cases: u64,
+}
+
+impl Default for Zr009Config {
+    fn default() -> Self {
+        Self { costly_fixtures: HashSet::new(), max_costly_cases: DEFAULT_ZR009_MAX_COSTLY_CASES }
+    }
+}
+
 /// Raw `[tool.zorilla]` section as it appears in TOML.
 #[derive(Debug, Default, Deserialize, Clone)]
 struct RawConfig {
@@ -316,6 +341,8 @@ struct RawRules {
     zr007: RawRuleCommon,
     #[serde(default, rename = "ZR008")]
     zr008: RawZr008,
+    #[serde(default, rename = "ZR009")]
+    zr009: RawZr009,
 }
 
 #[derive(Debug, Default, Deserialize, Clone)]
@@ -366,6 +393,16 @@ struct RawZr008 {
     enabled: Option<bool>,
     #[serde(default)]
     max_patches: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone)]
+struct RawZr009 {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    costly_fixtures: Option<Vec<String>>,
+    #[serde(default)]
+    max_costly_cases: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -485,7 +522,7 @@ impl Config {
     /// engine + rules consume.
     #[must_use]
     pub fn rule_config(&self) -> RuleConfig {
-        let toggles: [(&'static str, Option<bool>); 8] = [
+        let toggles: [(&'static str, Option<bool>); 9] = [
             ("ZR001", self.rules.zr001.enabled),
             ("ZR002", self.rules.zr002.enabled),
             ("ZR003", self.rules.zr003.enabled),
@@ -494,6 +531,7 @@ impl Config {
             ("ZR006", self.rules.zr006.enabled),
             ("ZR007", self.rules.zr007.enabled),
             ("ZR008", self.rules.zr008.enabled),
+            ("ZR009", self.rules.zr009.enabled),
         ];
         let mut disabled = HashSet::new();
         let mut enabled = HashSet::new();
@@ -554,6 +592,22 @@ impl Config {
             zr005: Zr005Config { allowed_prefixes, pure_callees, client_receivers },
             zr006: Zr006Config { max_patches },
             zr008: Zr008Config { max_patches: zr008_max_patches },
+            zr009: Zr009Config {
+                costly_fixtures: self
+                    .rules
+                    .zr009
+                    .costly_fixtures
+                    .iter()
+                    .flatten()
+                    .filter(|n| !n.is_empty())
+                    .cloned()
+                    .collect(),
+                max_costly_cases: self
+                    .rules
+                    .zr009
+                    .max_costly_cases
+                    .unwrap_or(DEFAULT_ZR009_MAX_COSTLY_CASES),
+            },
         }
     }
 }
@@ -575,6 +629,7 @@ pub(crate) mod keys {
 
     use super::{
         RawConfig, RawRuleCommon, RawRules, RawZr003, RawZr004, RawZr005, RawZr006, RawZr008,
+        RawZr009,
     };
 
     /// Carries the captured field list out through serde's error channel, which
@@ -656,6 +711,7 @@ pub(crate) mod keys {
             "ZR005" => field_names::<RawZr005>(),
             "ZR006" => field_names::<RawZr006>(),
             "ZR008" => field_names::<RawZr008>(),
+            "ZR009" => field_names::<RawZr009>(),
             _ => return None,
         })
     }
@@ -911,6 +967,32 @@ include = [\"root/**/*.py\"]\n",
         assert!(rc.is_enabled(rule));
         rc.disabled.insert("ZR001");
         assert!(!rc.is_enabled(rule));
+    }
+
+    #[test]
+    fn rule_config_reads_zr009_knobs_and_enable() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("pyproject.toml"),
+            "[tool.zorilla.rules.ZR009]\nenabled = true\n\
+             costly_fixtures = [\"postgres_server\", \"browser\", \"\"]\n\
+             max_costly_cases = 4\n",
+        )
+        .unwrap();
+        let rc = Config::discover(tmp.path()).unwrap().rule_config();
+        assert!(rc.enabled.contains("ZR009"));
+        let mut names: Vec<_> = rc.zr009.costly_fixtures.iter().cloned().collect();
+        names.sort();
+        assert_eq!(names, vec!["browser".to_string(), "postgres_server".to_string()]);
+        assert_eq!(rc.zr009.max_costly_cases, 4);
+    }
+
+    #[test]
+    fn rule_config_zr009_defaults() {
+        let rc = Config::default().rule_config();
+        assert!(!rc.enabled.contains("ZR009"));
+        assert!(rc.zr009.costly_fixtures.is_empty());
+        assert_eq!(rc.zr009.max_costly_cases, DEFAULT_ZR009_MAX_COSTLY_CASES);
     }
 
     #[test]

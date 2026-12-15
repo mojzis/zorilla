@@ -35,7 +35,7 @@ zorilla check --format json .          # one object per finding
 zorilla check --format sarif .         # for code-scanning tools
 zorilla overview .                     # findings grouped by file
 zorilla stats .                        # counters and per-rule breakdown
-zorilla list-rules                     # the eight rules
+zorilla list-rules                     # the nine rules
 zorilla explain ZR003                  # a rule's page, from the terminal
 ```
 

@@ -658,7 +658,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             rules.iter().map(|r| r["id"].as_str().expect("id is string")).collect();
         assert_eq!(
             codes,
-            vec!["ZR001", "ZR002", "ZR003", "ZR004", "ZR005", "ZR006", "ZR007", "ZR008"]
+            vec!["ZR001", "ZR002", "ZR003", "ZR004", "ZR005", "ZR006", "ZR007", "ZR008", "ZR009"]
         );
         // Every descriptor must carry a non-empty short + full
         // description; otherwise SARIF viewers fall back to the bare id,

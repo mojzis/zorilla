@@ -1,0 +1,6 @@
+# Shared example for issue #71 (ZR009 costly-grid). Static case counters
+# (zorilla ZR009, pycoati) should both count 64 cases for each test in
+# db/permissions/test_permissions.py.
+[rules.ZR009]
+enabled = true
+costly_fixtures = ["postgres_server"]

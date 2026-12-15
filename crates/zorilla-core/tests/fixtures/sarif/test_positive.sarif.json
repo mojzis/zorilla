@@ -56,6 +56,12 @@
               "name": "context-patch-stack",
               "shortDescription": { "text": "context-patch-stack" },
               "fullDescription": { "text": "<normalised>" }
+            },
+            {
+              "id": "ZR009",
+              "name": "costly-grid",
+              "shortDescription": { "text": "costly-grid" },
+              "fullDescription": { "text": "<normalised>" }
             }
           ]
         }
