@@ -18,6 +18,10 @@ pub enum Severity {
     #[default]
     Warning,
     Error,
+    /// Information, not a finding: the engine moves these into
+    /// [`Report::notes`], so they never reach `check`'s output or exit
+    /// code. `stats` and `overview` show them.
+    Note,
 }
 
 impl Severity {
@@ -27,6 +31,7 @@ impl Severity {
         match self {
             Self::Warning => "warning",
             Self::Error => "error",
+            Self::Note => "note",
         }
     }
 }
@@ -58,6 +63,9 @@ pub struct Report {
     /// matches `files_discovered`; callers that only need the count
     /// continue to read `files_discovered` for backward compatibility.
     pub discovered_files: Vec<PathBuf>,
+    /// [`Severity::Note`] results, sorted like `findings`. Not findings:
+    /// they never affect [`Self::exit_code`] or the `check` renderers.
+    pub notes: Vec<Finding>,
 }
 
 impl Report {
@@ -370,8 +378,12 @@ mod tests {
 
     #[test]
     fn summary_line_shape_is_stable() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 2, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 2,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         assert_eq!(report.summary_line(), "0 findings in 2 files discovered.");
     }
 
@@ -394,6 +406,7 @@ mod tests {
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         assert_eq!(report.exit_code(), 1);
     }
@@ -429,6 +442,7 @@ mod tests {
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
 
         let json = report.render_json(Path::new("/tmp/root"));
@@ -444,8 +458,12 @@ mod tests {
     fn json_and_sarif_end_with_single_trailing_newline() {
         // Keeps the three renderers consistent so CLI callers can use
         // `print!` uniformly without double-newline surprises.
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let json = report.render_json(Path::new(""));
         assert!(json.ends_with('\n'), "json should end with \\n, got {json:?}");
         assert!(!json.ends_with("\n\n"), "json should not end with double \\n, got {json:?}");
@@ -485,6 +503,7 @@ mod tests {
             ],
             files_discovered: 2,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let out = report.render_text(Path::new("/tmp/root"), name_lookup);
         // The footer is composed from `guide::report_footer` rather than
@@ -505,8 +524,12 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
 
     #[test]
     fn text_output_empty_prints_only_summary() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let out = report.render_text(Path::new(""), name_lookup);
         assert_eq!(out, "0 findings in 0 files discovered.\n");
     }
@@ -526,6 +549,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let out = report.render_text(Path::new(""), name_lookup);
         assert!(
@@ -548,6 +572,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         for rendered in [report.render_json(Path::new("")), report.render_sarif(Path::new(""))] {
             assert!(
@@ -580,6 +605,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             ],
             files_discovered: 2,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let json = report.render_json(Path::new("/tmp/root"));
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -596,8 +622,12 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
 
     #[test]
     fn json_output_empty_is_empty_array() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let json = report.render_json(Path::new(""));
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed.as_array().unwrap().is_empty());
@@ -616,6 +646,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let sarif = report.render_sarif(Path::new("/tmp/root"));
         let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
@@ -649,8 +680,12 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
         // Proof that `tool.driver.rules` is populated with the full
         // registry — GitHub code-scanning / Sonar consume this to render
         // human-readable titles and long-form descriptions on hover.
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let sarif = report.render_sarif(Path::new(""));
         let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
         let rules = parsed["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
@@ -692,6 +727,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let sarif = report.render_sarif(Path::new("/tmp/root"));
         let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
@@ -702,8 +738,12 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
 
     #[test]
     fn sarif_output_empty_has_no_results() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let sarif = report.render_sarif(Path::new(""));
         let parsed: serde_json::Value = serde_json::from_str(&sarif).unwrap();
         assert!(parsed["runs"][0]["results"].as_array().unwrap().is_empty());
@@ -726,6 +766,7 @@ tests/test_b.py:3:1: ZR001 conditional-test-logic: test function has conditional
             }],
             files_discovered: 1,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let out = report.render_text(Path::new("/tmp/test_bug.py"), name_lookup);
         assert!(

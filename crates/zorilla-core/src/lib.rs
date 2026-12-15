@@ -106,12 +106,17 @@ pub fn lint_with_filter<P: AsRef<Path>>(
         findings.retain(|f| cl.keeps(&f.file, f.line));
     }
 
+    // Notes ride the same pipeline (suppression, sort, changed-lines
+    // filter) and are split off last, so they never gate `check`.
+    let (notes, findings): (Vec<Finding>, Vec<Finding>) =
+        findings.into_iter().partition(|f| f.severity == Severity::Note);
+
     // Sort the discovered files by path so the `overview` subcommand's
     // clean-file enumeration is deterministic across platforms.
     let mut discovered_files: Vec<std::path::PathBuf> = files;
     discovered_files.sort();
 
-    Ok(Report { findings, files_discovered, discovered_files })
+    Ok(Report { findings, files_discovered, discovered_files, notes })
 }
 
 fn lint_one_file(
