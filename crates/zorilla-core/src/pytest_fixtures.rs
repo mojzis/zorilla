@@ -33,7 +33,10 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use tree_sitter::Node;
 
-use crate::ast::decorator_chain_segments;
+use crate::ast::{
+    call_kwargs, call_positional_args, chain_segments, decorator_chain_segments, enclosing_class,
+    enclosing_classes, string_literal,
+};
 
 /// The `scope=` of a fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,93 +208,48 @@ fn decorator_kwargs<'a, 't>(decorator: Node<'t>, source: &'a str) -> Vec<(&'a st
     call_kwargs(inner, source)
 }
 
-/// `(keyword, value)` pairs of a `call` node's argument list.
-#[must_use]
-pub fn call_kwargs<'a, 't>(call: Node<'t>, source: &'a str) -> Vec<(&'a str, Node<'t>)> {
-    let Some(args) = call.child_by_field_name("arguments") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cursor = args.walk();
-    for arg in args.named_children(&mut cursor) {
-        if arg.kind() != "keyword_argument" {
-            continue;
-        }
-        let (Some(name), Some(value)) =
-            (arg.child_by_field_name("name"), arg.child_by_field_name("value"))
-        else {
-            continue;
-        };
-        if let Ok(key) = name.utf8_text(source.as_bytes()) {
-            out.push((key, value));
-        }
-    }
-    out
-}
-
-/// Positional arguments of a `call` node, in order.
-#[must_use]
-pub fn call_positional_args(call: Node<'_>) -> Vec<Node<'_>> {
-    let Some(args) = call.child_by_field_name("arguments") else {
-        return Vec::new();
-    };
-    let mut cursor = args.walk();
-    args.named_children(&mut cursor)
-        .filter(|a| !matches!(a.kind(), "keyword_argument" | "comment"))
-        .collect()
-}
-
-/// The names pytest fills from fixtures.
+/// The parameters pytest fills from fixtures, with their identifier
+/// nodes.
 ///
 /// Every parameter without a default, minus a leading `self`/`cls` when
 /// `skip_receiver` is set and the function sits in a class. `*args` /
 /// `**kwargs` are not fixtures.
 #[must_use]
-pub fn parameter_names(func: Node<'_>, source: &str, skip_receiver: bool) -> Vec<String> {
+pub fn fixture_parameters<'t>(
+    func: Node<'t>,
+    source: &str,
+    skip_receiver: bool,
+) -> Vec<(String, Node<'t>)> {
     let Some(params) = func.child_by_field_name("parameters") else {
         return Vec::new();
     };
-    let in_class = crate::ast::enclosing_class(func).is_some();
+    let in_class = enclosing_class(func).is_some();
     let mut out = Vec::new();
     let mut cursor = params.walk();
     for (i, param) in params.named_children(&mut cursor).enumerate() {
         let name_node = match param.kind() {
             "identifier" => Some(param),
-            "typed_parameter" => {
-                let mut c = param.walk();
-                let first = param.named_children(&mut c).next();
-                first.filter(|n| n.kind() == "identifier")
-            }
+            "typed_parameter" => param.named_child(0).filter(|n| n.kind() == "identifier"),
             _ => None,
         };
-        let Some(name) = name_node.and_then(|n| n.utf8_text(source.as_bytes()).ok()) else {
+        let Some(node) = name_node else {
+            continue;
+        };
+        let Ok(name) = node.utf8_text(source.as_bytes()) else {
             continue;
         };
         if skip_receiver && in_class && i == 0 && (name == "self" || name == "cls") {
             continue;
         }
-        out.push(name.to_string());
+        out.push((name.to_string(), node));
     }
     out
 }
 
-/// The text of a plain string literal, without quotes. `None` for
-/// f-strings, implicit concatenation and non-strings.
+/// Just the names of [`fixture_parameters`].
 #[must_use]
-pub fn string_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if node.kind() != "string" {
-        return None;
-    }
-    let mut cursor = node.walk();
-    let mut content = None;
-    for child in node.named_children(&mut cursor) {
-        match child.kind() {
-            "interpolation" => return None,
-            "string_content" => content = child.utf8_text(source.as_bytes()).ok(),
-            _ => {}
-        }
-    }
-    Some(content.unwrap_or(""))
+pub fn parameter_names(func: Node<'_>, source: &str, skip_receiver: bool) -> Vec<String> {
+    fixture_parameters(func, source, skip_receiver).into_iter().map(|(n, _)| n).collect()
 }
 
 /// Module-level names bound exactly once to a list or tuple literal,
@@ -405,7 +363,7 @@ pub fn decorator_marks(def_node: Node<'_>) -> Vec<Node<'_>> {
 
 /// The mark expressions of a `pytestmark = ...` assignment directly in
 /// `body` (a module or a class block): the value itself, or each element
-/// when it is a list/tuple.
+/// when it is a list/tuple (bracketed or bare).
 #[must_use]
 pub fn pytestmark_marks<'t>(body: Node<'t>, source: &str) -> Vec<Node<'t>> {
     let mut out = Vec::new();
@@ -422,13 +380,13 @@ pub fn pytestmark_marks<'t>(body: Node<'t>, source: &str) -> Vec<Node<'t>> {
             let is_pytestmark =
                 expr.child_by_field_name("left").and_then(|l| l.utf8_text(source.as_bytes()).ok())
                     == Some("pytestmark");
-            let Some(right) = expr.child_by_field_name("right") else {
-                continue;
-            };
             if !is_pytestmark {
                 continue;
             }
-            if matches!(right.kind(), "list" | "tuple") {
+            let Some(right) = expr.child_by_field_name("right") else {
+                continue;
+            };
+            if matches!(right.kind(), "list" | "tuple" | "expression_list") {
                 let mut rc = right.walk();
                 out.extend(right.named_children(&mut rc).filter(|n| n.kind() != "comment"));
             } else {
@@ -455,45 +413,15 @@ pub fn collect_marks<'t>(test_fn: Node<'t>, module: Node<'t>, source: &str) -> V
     out
 }
 
-/// Enclosing `class_definition` nodes of `node`, innermost first.
-#[must_use]
-pub fn enclosing_classes(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut out = Vec::new();
-    let mut ancestor = node.parent();
-    while let Some(parent) = ancestor {
-        if parent.kind() == "class_definition" {
-            out.push(parent);
-        }
-        ancestor = parent.parent();
-    }
-    out
-}
-
 /// Is `mark` a `pytest.mark.<name>` (or `mark.<name>`) expression, bare
 /// or called? Returns the call node when called.
 #[must_use]
 pub fn mark_named<'t>(mark: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
     let target = if mark.kind() == "call" { mark.child_by_field_name("function")? } else { mark };
-    let mut segments = Vec::new();
-    collect_segments(target, source, &mut segments)?;
+    let segments = chain_segments(target, source)?;
     let n = segments.len();
     let matches = n >= 2 && segments[n - 1] == name && segments[n - 2] == "mark";
     matches.then_some(mark)
-}
-
-fn collect_segments<'a>(node: Node<'_>, source: &'a str, out: &mut Vec<&'a str>) -> Option<()> {
-    match node.kind() {
-        "identifier" => {
-            out.push(node.utf8_text(source.as_bytes()).ok()?);
-            Some(())
-        }
-        "attribute" => {
-            collect_segments(node.child_by_field_name("object")?, source, out)?;
-            out.push(node.child_by_field_name("attribute")?.utf8_text(source.as_bytes()).ok()?);
-            Some(())
-        }
-        _ => None,
-    }
 }
 
 /// Fixture names requested by `@pytest.mark.usefixtures("a", "b")`
@@ -566,13 +494,6 @@ impl FixtureIndex {
                 Some((dir, layer))
             })
             .collect();
-        Self { conftests }
-    }
-
-    /// Build an index from layers already in hand — for tests and for
-    /// callers that parse conftests themselves.
-    #[must_use]
-    pub fn from_layers(conftests: HashMap<PathBuf, FixtureLayer>) -> Self {
         Self { conftests }
     }
 
@@ -773,6 +694,45 @@ def not_a_fixture(x):
         let names: Vec<&str> =
             layers.iter().flat_map(|l| l.defs().iter().map(|d| d.name.as_str())).collect();
         assert_eq!(names, vec!["mid", "top"], "nearest conftest first");
+    }
+
+    #[test]
+    fn index_build_stops_at_the_config_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("project");
+        let tests = root.join("tests");
+        std::fs::create_dir_all(&tests).unwrap();
+        std::fs::write(tmp.path().join("conftest.py"), "@pytest.fixture\ndef above():\n    pass\n")
+            .unwrap();
+        std::fs::write(root.join("conftest.py"), "@pytest.fixture\ndef at_root():\n    pass\n")
+            .unwrap();
+        let test_file = tests.join("test_x.py");
+        std::fs::write(&test_file, "def test_x():\n    pass\n").unwrap();
+
+        let index = FixtureIndex::build(std::slice::from_ref(&test_file), Some(&root));
+        let names: Vec<&str> = index
+            .layers_for(&test_file)
+            .iter()
+            .flat_map(|l| l.defs().iter().map(|d| d.name.as_str()))
+            .collect();
+        assert_eq!(names, vec!["at_root"], "a conftest above the root is not read");
+    }
+
+    #[test]
+    fn a_fixture_defined_twice_resolves_to_the_later_definition() {
+        let l = layer(
+            "@pytest.fixture\ndef db():\n    pass\n\
+             @pytest.fixture(scope=\"session\")\ndef db():\n    pass\n",
+        );
+        assert_eq!(l.get("db").unwrap().scope, FixtureScope::Session);
+    }
+
+    #[test]
+    fn bare_tuple_pytestmark_yields_each_mark() {
+        let src = "pytestmark = pytest.mark.usefixtures(\"a\"), pytest.mark.usefixtures(\"b\")\n";
+        let tree = parse(src).unwrap();
+        let marks = pytestmark_marks(tree.root_node(), src);
+        assert_eq!(usefixtures_names(&marks, src), vec!["a", "b"]);
     }
 
     #[test]

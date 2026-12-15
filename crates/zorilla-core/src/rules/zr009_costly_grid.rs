@@ -30,16 +30,20 @@
 //! **Reported location**: the `def` line for the grid check; the
 //! parameter in the signature for the `pytest.raises` check.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
-use crate::ast::{call_final_name, iter_test_functions, walk_descendants};
+use crate::ast::{
+    call_final_name, call_kwargs, call_positional_args, enclosing_classes, iter_test_functions,
+    string_literal, walk_descendants,
+};
 use crate::pytest_fixtures::{
-    call_kwargs, call_positional_args, collect_marks, enclosing_classes, literal_len, mark_named,
-    parameter_names, string_literal, usefixtures_names, FixtureLayer, FixtureParams, Located,
-    ModuleConstants, Resolver,
+    collect_marks, fixture_parameters, literal_len, mark_named, usefixtures_names, FixtureLayer,
+    FixtureParams, Located, ModuleConstants, Resolver,
 };
 use crate::report::{Finding, Severity};
 use crate::rules::{Context, Rule, RuleConfig};
@@ -82,13 +86,24 @@ impl Rule for CostlyGridRule {
         let conftest_layers = ctx.fixtures.map(|i| i.layers_for(ctx.file)).unwrap_or_default();
         let generates_tests = defines_function(root, ctx.source, "pytest_generate_tests");
 
-        for test_fn in iter_test_functions(ctx.tree, ctx.source) {
-            let class_layers: Vec<FixtureLayer> = enclosing_classes(test_fn)
-                .into_iter()
-                .filter_map(|c| c.child_by_field_name("body"))
-                .map(|body| FixtureLayer::from_body(body, ctx.source, &consts))
+        // Each class body is read once, however many tests it holds.
+        let mut class_layers: HashMap<usize, FixtureLayer> = HashMap::new();
+        let tests: Vec<Node<'_>> = iter_test_functions(ctx.tree, ctx.source).collect();
+        for test_fn in &tests {
+            for class in enclosing_classes(*test_fn) {
+                class_layers.entry(class.id()).or_insert_with(|| {
+                    class.child_by_field_name("body").map_or_else(FixtureLayer::default, |body| {
+                        FixtureLayer::from_body(body, ctx.source, &consts)
+                    })
+                });
+            }
+        }
+
+        for test_fn in tests {
+            let mut layers: Vec<&FixtureLayer> = enclosing_classes(test_fn)
+                .iter()
+                .filter_map(|c| class_layers.get(&c.id()))
                 .collect();
-            let mut layers: Vec<&FixtureLayer> = class_layers.iter().collect();
             layers.push(&module_layer);
             layers.extend(conftest_layers.iter().copied());
             let resolver = Resolver::new(layers);
@@ -144,6 +159,9 @@ struct TestShape<'t> {
     /// pytest uses the value, not a fixture, wherever the name is asked
     /// for in this test's closure.
     direct_values: HashSet<String>,
+    /// Every name a `parametrize` mark names, direct or `indirect`. pytest
+    /// ignores a fixture's own `params=` when a mark parametrizes it.
+    parametrized: HashSet<String>,
     /// Fixture names requested: parameters, `usefixtures`, autouse.
     requests: Vec<String>,
     /// Parameters that request a fixture, with their signature node.
@@ -161,18 +179,19 @@ impl<'t> TestShape<'t> {
         let marks = collect_marks(test_fn, module, source);
         let mut dimensions = Vec::new();
         let mut direct_values = HashSet::new();
+        let mut parametrized = HashSet::new();
         for mark in &marks {
             if let Some(call) = mark_named(*mark, source, "parametrize") {
                 let dim = read_parametrize(call, source, consts);
                 dimensions.push(dim.rows);
                 direct_values.extend(dim.direct_names);
+                parametrized.extend(dim.names);
             }
         }
 
-        let params = parameter_names(test_fn, source, true);
-        let fixture_params: Vec<(String, Node<'t>)> = parameter_nodes(test_fn, source)
+        let fixture_params: Vec<(String, Node<'t>)> = fixture_parameters(test_fn, source, true)
             .into_iter()
-            .filter(|(name, _)| params.contains(name) && !direct_values.contains(name))
+            .filter(|(name, _)| !direct_values.contains(name))
             .collect();
 
         let mut requests: Vec<String> = fixture_params.iter().map(|(n, _)| n.clone()).collect();
@@ -180,7 +199,7 @@ impl<'t> TestShape<'t> {
         requests.extend(resolver.autouse_names().into_iter().map(str::to_string));
         requests.retain(|n| !direct_values.contains(n));
 
-        Self { dimensions, direct_values, requests, fixture_params }
+        Self { dimensions, direct_values, parametrized, requests, fixture_params }
     }
 
     /// Product of every grid dimension and every fixture `params=` in the
@@ -191,6 +210,9 @@ impl<'t> TestShape<'t> {
             cases = cases.saturating_mul((*rows)?);
         }
         for located in graph.closure(&self.requests) {
+            if self.parametrized.contains(&located.def.name) {
+                continue;
+            }
             match located.def.params {
                 FixtureParams::None => {}
                 FixtureParams::Count(n) => cases = cases.saturating_mul(n),
@@ -204,12 +226,15 @@ impl<'t> TestShape<'t> {
 /// One `@pytest.mark.parametrize(...)`.
 struct Dimension {
     rows: Option<u64>,
+    /// Every argname.
+    names: Vec<String>,
+    /// Argnames not routed through a fixture by `indirect`.
     direct_names: Vec<String>,
 }
 
 fn read_parametrize(mark: Node<'_>, source: &str, consts: &ModuleConstants) -> Dimension {
     if mark.kind() != "call" {
-        return Dimension { rows: None, direct_names: Vec::new() };
+        return Dimension { rows: None, names: Vec::new(), direct_names: Vec::new() };
     }
     let positional = call_positional_args(mark);
     let kwargs = call_kwargs(mark, source);
@@ -240,8 +265,8 @@ fn read_parametrize(mark: Node<'_>, source: &str, consts: &ModuleConstants) -> D
         }
         _ => HashSet::new(),
     };
-    let direct_names = names.into_iter().filter(|n| !indirect.contains(n)).collect();
-    Dimension { rows, direct_names }
+    let direct_names = names.iter().filter(|n| !indirect.contains(*n)).cloned().collect();
+    Dimension { rows, names, direct_names }
 }
 
 /// `"a, b"` or `["a", "b"]` / `("a", "b")` → names.
@@ -263,28 +288,6 @@ fn argnames(node: Node<'_>, source: &str) -> Vec<String> {
             .collect();
     }
     Vec::new()
-}
-
-/// Parameter names with their identifier nodes, for locating findings.
-fn parameter_nodes<'t>(func: Node<'t>, source: &str) -> Vec<(String, Node<'t>)> {
-    let Some(params) = func.child_by_field_name("parameters") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut cursor = params.walk();
-    for param in params.named_children(&mut cursor) {
-        let node = match param.kind() {
-            "identifier" => Some(param),
-            "typed_parameter" => param.named_child(0).filter(|n| n.kind() == "identifier"),
-            _ => None,
-        };
-        if let Some(node) = node {
-            if let Ok(name) = node.utf8_text(source.as_bytes()) {
-                out.push((name.to_string(), node));
-            }
-        }
-    }
-    out
 }
 
 /// A top-level `def <name>` in `module`?
@@ -392,7 +395,7 @@ impl<'a> Graph<'a, '_> {
             for dep in self.deps(step) {
                 let dep_per_case = per_case || dep.may_run_per_test();
                 let dep_key = (dep.name, dep.def.map(|l| l.layer), dep_per_case);
-                if let std::collections::hash_map::Entry::Vacant(e) = parents.entry(dep_key) {
+                if let Entry::Vacant(e) = parents.entry(dep_key) {
                     e.insert(Some(key));
                     queue.push_back((dep, dep_per_case));
                 }
@@ -454,10 +457,10 @@ fn only_passed_into_raises(body: Node<'_>, name: &str, source: &str) -> bool {
     let mut uses = 0usize;
     let all_ok = walk_descendants(body, |node| {
         if node.kind() != "identifier" || node.utf8_text(source.as_bytes()).ok() != Some(name) {
-            return std::ops::ControlFlow::Continue(());
+            return ControlFlow::Continue(());
         }
         let Some(parent) = node.parent() else {
-            return std::ops::ControlFlow::Continue(());
+            return ControlFlow::Continue(());
         };
         // `x.name` and `f(name=...)` are other names, not this one.
         let is_attr_name =
@@ -465,16 +468,16 @@ fn only_passed_into_raises(body: Node<'_>, name: &str, source: &str) -> bool {
         let is_kwarg_name =
             parent.kind() == "keyword_argument" && parent.child_by_field_name("name") == Some(node);
         if is_attr_name || is_kwarg_name {
-            return std::ops::ControlFlow::Continue(());
+            return ControlFlow::Continue(());
         }
         uses += 1;
         let arg_list =
             if parent.kind() == "keyword_argument" { parent.parent() } else { Some(parent) };
         let as_argument = arg_list.is_some_and(|a| a.kind() == "argument_list");
         if as_argument && inside_raises_block(node, body, source) {
-            std::ops::ControlFlow::Continue(())
+            ControlFlow::Continue(())
         } else {
-            std::ops::ControlFlow::Break(())
+            ControlFlow::Break(())
         }
     })
     .is_continue();
@@ -505,9 +508,9 @@ fn inside_raises_block(node: Node<'_>, stop: Node<'_>, source: &str) -> bool {
                     }
                 }
                 if n.kind() == "block" {
-                    return std::ops::ControlFlow::Break(());
+                    return ControlFlow::Break(());
                 }
-                std::ops::ControlFlow::Continue(())
+                ControlFlow::Continue(())
             });
             if found {
                 return true;
@@ -647,6 +650,34 @@ def test_grid(seeded_db, c):
         let out = run(&src, &["postgres_server"]);
         assert_eq!(out.len(), 1);
         assert!(out[0].message.starts_with("9 cases"));
+    }
+
+    #[test]
+    fn indirect_parametrize_replaces_the_fixtures_own_params() {
+        // pytest ignores `params=` on a fixture a mark parametrizes, so
+        // this is 3 x 3 = 9 cases, not 3 x 2 x 3.
+        let src = format!(
+            "{CHAIN}
+@pytest.fixture(params=[\"x\", \"y\"])
+def flavoured_db(seeded_db, request):
+    return request.param
+
+@pytest.mark.parametrize(\"flavoured_db\", [1, 2, 3], indirect=[\"flavoured_db\"])
+@pytest.mark.parametrize(\"c\", [1, 2, 3])
+def test_grid(flavoured_db, c):
+    pass
+"
+        );
+        let out = run(&src, &["postgres_server"]);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].message.starts_with(
+                "9 cases reach costly fixture postgres_server \
+                 via flavoured_db → seeded_db → session → database_url;"
+            ),
+            "{}",
+            out[0].message
+        );
     }
 
     #[test]
@@ -790,6 +821,21 @@ async def test_rejects(session, bad):
         assert!(out[0]
             .message
             .starts_with("costly fixture page is only passed into a call expected to raise;"));
+    }
+
+    #[test]
+    fn raises_check_handles_as_targets_nested_withs_and_typed_parameters() {
+        let src = format!(
+            "{CHAIN}
+def test_rejects(session: Session):
+    with pytest.raises(ValueError) as excinfo:
+        with open(\"x\"):
+            Repo(session)
+"
+        );
+        let out = run(&src, &["postgres_server"]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!((out[0].line, out[0].column), (19, 18));
     }
 
     #[test]

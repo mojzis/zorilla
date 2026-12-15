@@ -12,7 +12,7 @@ pub mod discovery;
 pub mod guide;
 pub mod overview;
 pub mod parse;
-pub mod pytest_fixtures;
+pub(crate) mod pytest_fixtures;
 pub mod report;
 pub mod rules;
 pub mod stats;
@@ -31,6 +31,7 @@ pub use overview::{
     OverviewSummary,
 };
 pub use parse::ParseError;
+pub use pytest_fixtures::FixtureIndex;
 pub use report::{Finding, Report, Severity};
 pub use rules::{Context, Rule};
 pub use stats::{compute_stats, format_stats_json, format_stats_text, ScanStats};

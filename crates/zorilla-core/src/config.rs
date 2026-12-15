@@ -522,7 +522,7 @@ impl Config {
     /// engine + rules consume.
     #[must_use]
     pub fn rule_config(&self) -> RuleConfig {
-        let toggles: [(&'static str, Option<bool>); 9] = [
+        let toggles: &[(&'static str, Option<bool>)] = &[
             ("ZR001", self.rules.zr001.enabled),
             ("ZR002", self.rules.zr002.enabled),
             ("ZR003", self.rules.zr003.enabled),
@@ -535,7 +535,7 @@ impl Config {
         ];
         let mut disabled = HashSet::new();
         let mut enabled = HashSet::new();
-        for (code, toggle) in toggles {
+        for &(code, toggle) in toggles {
             match toggle {
                 Some(false) => {
                     disabled.insert(code);
@@ -936,7 +936,7 @@ include = [\"root/**/*.py\"]\n",
 
     impl crate::rules::Rule for OffByDefault {
         fn code(&self) -> &'static str {
-            "ZR002"
+            "ZRTEST"
         }
         fn name(&self) -> &'static str {
             "off-by-default"
@@ -945,7 +945,7 @@ include = [\"root/**/*.py\"]\n",
             false
         }
         fn doc(&self) -> &'static str {
-            "# ZR002"
+            "# ZRTEST"
         }
         fn check(&self, _: &crate::rules::Context<'_>, _: &mut Vec<crate::Finding>) {}
     }
@@ -954,9 +954,9 @@ include = [\"root/**/*.py\"]\n",
     fn is_enabled_turns_on_an_off_by_default_rule_only_when_asked() {
         let mut rc = RuleConfig::default();
         assert!(!rc.is_enabled(&OffByDefault), "off by default stays off without config");
-        rc.enabled.insert("ZR002");
+        rc.enabled.insert("ZRTEST");
         assert!(rc.is_enabled(&OffByDefault), "`enabled = true` switches it on");
-        rc.disabled.insert("ZR002");
+        rc.disabled.insert("ZRTEST");
         assert!(!rc.is_enabled(&OffByDefault), "an explicit disable wins");
     }
 

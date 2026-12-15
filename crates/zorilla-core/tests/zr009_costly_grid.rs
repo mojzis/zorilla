@@ -208,7 +208,8 @@ fn autouse_and_usefixtures_from_conftest_reach_the_costly_fixture() {
         ("conftest.py", ROOT_CONFTEST),
         (
             "tests/conftest.py",
-            "import pytest\n\n@pytest.fixture(autouse=True)\ndef clean_db(database_url):\n    yield\n",
+            "import pytest\n\n@pytest.fixture(autouse=True)\n\
+             def clean_db(database_url):\n    yield\n",
         ),
         ("tests/test_grid.py", &grid_using("tmp_path")),
     ]);
@@ -239,11 +240,12 @@ fn raises_only_fixture_from_conftest_is_flagged() {
     let found = lint_tree(&[
         ("zorilla.toml", ENABLED),
         ("conftest.py", ROOT_CONFTEST),
-        (
-"tests/conftest.py", SESSION_CONFTEST),
+        ("tests/conftest.py", SESSION_CONFTEST),
         (
             "tests/test_repo.py",
-            "import pytest\n\ndef test_rejects(session):\n    with pytest.raises(ValueError):\n        Repo(session, limit=-1)\n",
+            "import pytest\n\ndef test_rejects(session):\n\
+             \x20   with pytest.raises(ValueError):\n\
+             \x20       Repo(session, limit=-1)\n",
         ),
     ]);
     let found = zr009(&found);

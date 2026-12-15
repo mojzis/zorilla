@@ -421,20 +421,9 @@ fn client_typed_params<'a>(test_fn: Node<'_>, source: &'a str) -> Vec<&'a str> {
 /// Returns `None` if the node is an f-string or otherwise carries
 /// interpolation children we refuse to interpret in v0.1.
 fn string_content<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    // Reject f-strings: a plain string node has no `interpolation` child.
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "interpolation" {
-            return None;
-        }
-    }
-
-    // Prefer `string_content` child when present (modern tree-sitter-python).
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if child.kind() == "string_content" {
-            return child.utf8_text(source.as_bytes()).ok();
-        }
+    // A `string` node: `None` for f-strings, else its `string_content`.
+    if node.kind() == "string" {
+        return crate::ast::string_literal(node, source);
     }
 
     // Fallback: strip one layer of quote characters off the raw text. This
