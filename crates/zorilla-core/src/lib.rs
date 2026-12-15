@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod guide;
 pub mod overview;
 pub mod parse;
+pub mod pytest_fixtures;
 pub mod report;
 pub mod rules;
 pub mod stats;
@@ -81,8 +82,17 @@ pub fn lint_with_filter<P: AsRef<Path>>(
     let rule_config = config.rule_config();
     let registry = rules::registry::all();
 
-    let mut findings: Vec<Finding> =
-        files.par_iter().flat_map(|file| lint_one_file(file, registry, &rule_config)).collect();
+    // Project-wide pre-pass: only when an enabled rule needs to follow
+    // fixtures across `conftest.py` files.
+    let fixture_index = registry
+        .iter()
+        .any(|r| rule_config.is_enabled(*r) && r.needs_fixture_index(&rule_config))
+        .then(|| pytest_fixtures::FixtureIndex::build(&files, config.root()));
+
+    let mut findings: Vec<Finding> = files
+        .par_iter()
+        .flat_map(|file| lint_one_file(file, registry, &rule_config, fixture_index.as_ref()))
+        .collect();
     // `discover` returns files in OS-dependent directory-walk order, so
     // the rayon output — though order-preserving w.r.t. its input — is
     // not canonical. Sort here so every consumer of `Report.findings`
@@ -107,6 +117,7 @@ fn lint_one_file(
     file: &Path,
     registry: &[&'static dyn Rule],
     rule_config: &RuleConfig,
+    fixtures: Option<&pytest_fixtures::FixtureIndex>,
 ) -> Vec<Finding> {
     let Ok(source) = std::fs::read_to_string(file) else {
         return Vec::new();
@@ -122,6 +133,7 @@ fn lint_one_file(
         tree: &tree,
         config: rule_config,
         suppressions: &suppressions,
+        fixtures,
     };
 
     let mut out = Vec::new();

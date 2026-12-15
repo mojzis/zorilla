@@ -62,6 +62,7 @@ fn run_single_rule(rule: &dyn Rule, path: &Path) -> Vec<Finding> {
         tree: &tree,
         config: &config,
         suppressions: &suppressions,
+        fixtures: None,
     };
     let mut out = Vec::new();
     rule.check(&ctx, &mut out);
@@ -85,6 +86,7 @@ fn run_all_rules_with_suppressions(path: &Path) -> Vec<Finding> {
         tree: &tree,
         config: &config,
         suppressions: &suppressions,
+        fixtures: None,
     };
     let mut out = Vec::new();
     for rule in registry::all() {

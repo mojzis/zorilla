@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use crate::pytest_fixtures::FixtureIndex;
 use crate::report::Finding;
 use crate::suppress::Suppressions;
 
@@ -34,6 +35,9 @@ pub struct Context<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub config: &'a RuleConfig,
     pub suppressions: &'a Suppressions,
+    /// The run's `conftest.py` fixture layers, when an enabled rule asked
+    /// for them via [`Rule::needs_fixture_index`]; `None` otherwise.
+    pub fixtures: Option<&'a FixtureIndex>,
 }
 
 /// A single rule.
@@ -50,6 +54,13 @@ pub trait Rule: Sync {
     /// Whether the rule is on when the user writes no per-rule config.
     fn default_enabled(&self) -> bool {
         true
+    }
+
+    /// Does this rule need the project-wide [`FixtureIndex`] under
+    /// `config`? The engine builds the index (a pre-pass over every
+    /// applicable `conftest.py`) only when some enabled rule says yes.
+    fn needs_fixture_index(&self, _config: &RuleConfig) -> bool {
+        false
     }
 
     /// Long-form markdown documentation for this rule — the body shown

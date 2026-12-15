@@ -158,6 +158,7 @@ mod tests {
             tree: &tree,
             config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR003_NO_ASSERTION.check(&ctx, &mut out);

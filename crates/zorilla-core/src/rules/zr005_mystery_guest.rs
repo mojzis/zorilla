@@ -1031,6 +1031,7 @@ mod tests {
             tree: &tree,
             config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR005_MYSTERY_GUEST.check(&ctx, &mut out);
