@@ -168,6 +168,7 @@ mod tests {
             tree: &tree,
             config: &config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR007_EMPTY_TEST.check(&ctx, &mut out);

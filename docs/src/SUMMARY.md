@@ -18,3 +18,4 @@
 - [ZR006 patch-stack](rules/ZR006.md)
 - [ZR007 empty-test](rules/ZR007.md)
 - [ZR008 context-patch-stack](rules/ZR008.md)
+- [ZR009 costly-grid](rules/ZR009.md)

@@ -274,6 +274,7 @@ mod tests {
             tree: &tree,
             config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR008_CONTEXT_PATCH_STACK.check(&ctx, &mut out);

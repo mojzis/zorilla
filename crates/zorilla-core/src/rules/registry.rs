@@ -12,6 +12,7 @@ use super::zr005_mystery_guest::ZR005_MYSTERY_GUEST;
 use super::zr006_patch_stack::ZR006_PATCH_STACK;
 use super::zr007_empty_test::ZR007_EMPTY_TEST;
 use super::zr008_context_patch_stack::ZR008_CONTEXT_PATCH_STACK;
+use super::zr009_costly_grid::ZR009_COSTLY_GRID;
 use super::Rule;
 
 static ALL_RULES: &[&dyn Rule] = &[
@@ -23,6 +24,7 @@ static ALL_RULES: &[&dyn Rule] = &[
     &ZR006_PATCH_STACK,
     &ZR007_EMPTY_TEST,
     &ZR008_CONTEXT_PATCH_STACK,
+    &ZR009_COSTLY_GRID,
 ];
 
 /// Return every rule known to the engine, in ZR-code order.
@@ -52,7 +54,7 @@ mod tests {
         let codes: Vec<_> = all().iter().map(|r| r.code()).collect();
         assert_eq!(
             codes,
-            vec!["ZR001", "ZR002", "ZR003", "ZR004", "ZR005", "ZR006", "ZR007", "ZR008"]
+            vec!["ZR001", "ZR002", "ZR003", "ZR004", "ZR005", "ZR006", "ZR007", "ZR008", "ZR009"]
         );
     }
 

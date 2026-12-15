@@ -414,6 +414,15 @@ pub fn decorator_chain_segments<'a>(decorator_node: Node<'_>, source: &'a str) -
     out
 }
 
+/// The dotted segments of an `identifier` / `attribute` expression
+/// (`pytest.mark.parametrize` → `["pytest", "mark", "parametrize"]`), or
+/// `None` for anything else.
+#[must_use]
+pub(crate) fn chain_segments<'a>(expr: Node<'_>, source: &'a str) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    collect_chain_into(expr, source, &mut out).then_some(out)
+}
+
 /// Walk an `identifier`/`attribute` chain left-to-right, appending each
 /// segment name to `out`. Returns `false` if the chain contains any
 /// non-attribute/non-identifier node (e.g. a subscript) — caller treats
@@ -520,14 +529,21 @@ pub(crate) fn decorated_definition_has_skip_or_xfail(
 /// external caller today.
 #[must_use]
 pub(crate) fn enclosing_class(node: Node<'_>) -> Option<Node<'_>> {
+    enclosing_classes(node).into_iter().next()
+}
+
+/// Enclosing `class_definition` nodes of `node`, innermost first.
+#[must_use]
+pub(crate) fn enclosing_classes(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut out = Vec::new();
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor {
         if parent.kind() == "class_definition" {
-            return Some(parent);
+            out.push(parent);
         }
         ancestor = parent.parent();
     }
-    None
+    out
 }
 
 /// Is `decorator` a `@pytest.mark.skip` / `@pytest.mark.xfail` decorator
@@ -702,6 +718,61 @@ fn with_statement_is_assertion_context(with_node: Node<'_>, source: &str) -> boo
         ControlFlow::Continue(())
     });
     found
+}
+
+/// `(keyword, value)` pairs of a `call` node's argument list.
+#[must_use]
+pub(crate) fn call_kwargs<'a, 't>(call: Node<'t>, source: &'a str) -> Vec<(&'a str, Node<'t>)> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = args.walk();
+    for arg in args.named_children(&mut cursor) {
+        if arg.kind() != "keyword_argument" {
+            continue;
+        }
+        let (Some(name), Some(value)) =
+            (arg.child_by_field_name("name"), arg.child_by_field_name("value"))
+        else {
+            continue;
+        };
+        if let Ok(key) = name.utf8_text(source.as_bytes()) {
+            out.push((key, value));
+        }
+    }
+    out
+}
+
+/// Positional arguments of a `call` node, in order.
+#[must_use]
+pub(crate) fn call_positional_args(call: Node<'_>) -> Vec<Node<'_>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = args.walk();
+    args.named_children(&mut cursor)
+        .filter(|a| !matches!(a.kind(), "keyword_argument" | "comment"))
+        .collect()
+}
+
+/// The text of a plain string literal, without quotes. `None` for
+/// f-strings, implicit concatenation and non-strings.
+#[must_use]
+pub(crate) fn string_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut content = None;
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "interpolation" => return None,
+            "string_content" => content = child.utf8_text(source.as_bytes()).ok(),
+            _ => {}
+        }
+    }
+    Some(content.unwrap_or(""))
 }
 
 #[cfg(test)]
@@ -1187,5 +1258,19 @@ def test_foo():
         let tree = parse(src).unwrap();
         let test_fn = find_fn(&tree, src, "test_foo");
         assert!(!test_has_runtime_skip_call(test_fn, src));
+    }
+
+    #[test]
+    fn string_literal_reads_plain_strings_and_rejects_f_strings() {
+        let src = "a = \"plain\"\nb = f\"x{y}\"\nc = \"\"\n";
+        let tree = crate::parse::parse(src).unwrap();
+        let mut strings = Vec::new();
+        let _ = walk_descendants::<()>(tree.root_node(), |n| {
+            if n.kind() == "string" {
+                strings.push(string_literal(n, src));
+            }
+            ControlFlow::Continue(())
+        });
+        assert_eq!(strings, vec![Some("plain"), None, Some("")]);
     }
 }

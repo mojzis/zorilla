@@ -2,9 +2,8 @@
 
 A check run reported findings. Work them one at a time.
 
-**Read the finding.** The shape is `path:line:col: CODE name: message`; line and
-column are 1-indexed. `zorilla explain ZR003` prints the long-form rule
-documentation, with examples of what does and does not fire.
+**Read the finding.** The shape is `path:line:col: CODE name: message` (1-indexed).
+`zorilla explain ZR003` prints the rule's page, with examples.
 
 **Apply the remedy ladder.** Take the first entry that matches the code you are
 holding; the order is roughly cheapest fix first.
@@ -23,8 +22,8 @@ holding; the order is roughly cheapest fix first.
    asserts. A loop over cases becomes `@pytest.mark.parametrize`; an `if` over
    environments becomes two tests or a skip marker; a `try`/`except` becomes
    `pytest.raises`.
-5. ZR004 assertion-roulette: the asserts reach for several subjects. Split the
-   test by subject, or give each assert a message; one subject never fires.
+5. ZR004 assertion-roulette: the asserts reach for several subjects. Split by
+   subject, or give each assert a message.
 6. ZR006 patch-stack and ZR008 context-patch-stack: too much mocking for one
    test. Extract a seam and build a fake once, or move the setup into a
    fixture.
@@ -32,9 +31,11 @@ holding; the order is roughly cheapest fix first.
    local double. If the literal is genuinely local and safe, add its prefix to
    `ZR005.allowed_prefixes`; if it only ever feeds a parser the tool does not
    know, name that parser in `ZR005.extra_pure_callees`.
-8. The smell is deliberate, and only then: suppress it with
-   `# zorilla: ignore[ZR001] -- <reason>` on the offending line. The reason is
-   required, and the bracketed code keeps the suppression narrow.
+8. ZR009 costly-grid: run the grid on a plain function without the costly
+   fixture, plus one wiring case with it (or widen the fixture's scope); a
+   fixture only fed to a constructor that must raise becomes a stub.
+9. The smell is deliberate, and only then: `# zorilla: ignore[ZR001] -- <reason>`
+   on the offending line. The reason is required; the code keeps it narrow.
 
 **Around every edit.** Run the test suite before you touch anything. Refactor.
 Run the test suite again. Then re-check the file you edited, by name:
@@ -43,9 +44,8 @@ Run the test suite again. Then re-check the file you edited, by name:
 zorilla check tests/test_orders.py
 ```
 
-A named file is linted directly, so the answer comes back in milliseconds
-instead of a whole-tree scan. The finding must be gone and no new finding may
-appear. If either fails, revert the edit.
+A named file is linted directly, in milliseconds. The finding must be gone and
+no new finding may appear; if either fails, revert the edit.
 
 **Do not:**
 

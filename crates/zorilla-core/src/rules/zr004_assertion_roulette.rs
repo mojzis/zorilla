@@ -309,6 +309,7 @@ mod tests {
             tree: &tree,
             config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR004_ASSERTION_ROULETTE.check(&ctx, &mut out);

@@ -1,0 +1,9 @@
+# Shared example for issue #71 (ZR009 costly-grid). Static case counters
+# (zorilla ZR009, pycoati) should both count 64 cases for each test in
+# db/permissions/test_permissions.py.
+[rules.ZR009]
+enabled = true
+# Name the fixture whose setup repeats per case: seeded_db seeds a
+# database for every test. postgres_server is session-scoped, so it is
+# set up once however large the grid is.
+costly_fixtures = ["seeded_db"]

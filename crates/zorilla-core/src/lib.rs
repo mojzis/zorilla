@@ -12,6 +12,7 @@ pub mod discovery;
 pub mod guide;
 pub mod overview;
 pub mod parse;
+pub(crate) mod pytest_fixtures;
 pub mod report;
 pub mod rules;
 pub mod stats;
@@ -30,6 +31,7 @@ pub use overview::{
     OverviewSummary,
 };
 pub use parse::ParseError;
+pub use pytest_fixtures::FixtureIndex;
 pub use report::{Finding, Report, Severity};
 pub use rules::{Context, Rule};
 pub use stats::{compute_stats, format_stats_json, format_stats_text, ScanStats};
@@ -81,8 +83,17 @@ pub fn lint_with_filter<P: AsRef<Path>>(
     let rule_config = config.rule_config();
     let registry = rules::registry::all();
 
-    let mut findings: Vec<Finding> =
-        files.par_iter().flat_map(|file| lint_one_file(file, registry, &rule_config)).collect();
+    // Project-wide pre-pass: only when an enabled rule needs to follow
+    // fixtures across `conftest.py` files.
+    let fixture_index = registry
+        .iter()
+        .any(|r| rule_config.is_enabled(*r) && r.needs_fixture_index(&rule_config))
+        .then(|| pytest_fixtures::FixtureIndex::build(&files, config.root()));
+
+    let mut findings: Vec<Finding> = files
+        .par_iter()
+        .flat_map(|file| lint_one_file(file, registry, &rule_config, fixture_index.as_ref()))
+        .collect();
     // `discover` returns files in OS-dependent directory-walk order, so
     // the rayon output — though order-preserving w.r.t. its input — is
     // not canonical. Sort here so every consumer of `Report.findings`
@@ -95,18 +106,24 @@ pub fn lint_with_filter<P: AsRef<Path>>(
         findings.retain(|f| cl.keeps(&f.file, f.line));
     }
 
+    // Notes ride the same pipeline (suppression, sort, changed-lines
+    // filter) and are split off last, so they never gate `check`.
+    let (notes, findings): (Vec<Finding>, Vec<Finding>) =
+        findings.into_iter().partition(|f| f.severity == Severity::Note);
+
     // Sort the discovered files by path so the `overview` subcommand's
     // clean-file enumeration is deterministic across platforms.
     let mut discovered_files: Vec<std::path::PathBuf> = files;
     discovered_files.sort();
 
-    Ok(Report { findings, files_discovered, discovered_files })
+    Ok(Report { findings, files_discovered, discovered_files, notes })
 }
 
 fn lint_one_file(
     file: &Path,
     registry: &[&'static dyn Rule],
     rule_config: &RuleConfig,
+    fixtures: Option<&pytest_fixtures::FixtureIndex>,
 ) -> Vec<Finding> {
     let Ok(source) = std::fs::read_to_string(file) else {
         return Vec::new();
@@ -122,14 +139,12 @@ fn lint_one_file(
         tree: &tree,
         config: rule_config,
         suppressions: &suppressions,
+        fixtures,
     };
 
     let mut out = Vec::new();
     for rule in registry {
-        if rule_config.disabled.contains(rule.code()) {
-            continue;
-        }
-        if !rule.default_enabled() {
+        if !rule_config.is_enabled(*rule) {
             continue;
         }
         // File-scope `# zorilla: ignore-file[CODE]` (and the bare
@@ -214,6 +229,7 @@ mod tests {
         assert_eq!(rule_name_for("ZR006"), "patch-stack");
         assert_eq!(rule_name_for("ZR007"), "empty-test");
         assert_eq!(rule_name_for("ZR008"), "context-patch-stack");
+        assert_eq!(rule_name_for("ZR009"), "costly-grid");
         assert_eq!(rule_name_for("ZRwhatever"), "unknown");
     }
 

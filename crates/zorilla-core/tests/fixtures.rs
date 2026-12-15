@@ -62,6 +62,7 @@ fn run_single_rule(rule: &dyn Rule, path: &Path) -> Vec<Finding> {
         tree: &tree,
         config: &config,
         suppressions: &suppressions,
+        fixtures: None,
     };
     let mut out = Vec::new();
     rule.check(&ctx, &mut out);
@@ -71,7 +72,7 @@ fn run_single_rule(rule: &dyn Rule, path: &Path) -> Vec<Finding> {
 /// Mirror of `zorilla_core::lint_one_file` for fixture-level
 /// integration: parse suppressions, short-circuit per code via
 /// `suppresses_code`, run every registered rule (modulo
-/// `RuleConfig.disabled` and `default_enabled`), then filter by
+/// `RuleConfig::is_enabled`), then filter by
 /// suppressions. Used only by the `zr_suppress/` fixture dir, where
 /// expectations cover findings produced by *any* rule.
 fn run_all_rules_with_suppressions(path: &Path) -> Vec<Finding> {
@@ -85,16 +86,14 @@ fn run_all_rules_with_suppressions(path: &Path) -> Vec<Finding> {
         tree: &tree,
         config: &config,
         suppressions: &suppressions,
+        fixtures: None,
     };
     let mut out = Vec::new();
     for rule in registry::all() {
         // Mirror the engine's filters in the same order as
-        // `lint_one_file`: per-rule disable first, then default-enabled,
-        // then file-scope `ignore-file[<code>]` short-circuit.
-        if config.disabled.contains(rule.code()) {
-            continue;
-        }
-        if !rule.default_enabled() {
+        // `lint_one_file`: enabled-ness (explicit toggle, then the rule's
+        // default), then file-scope `ignore-file[<code>]` short-circuit.
+        if !config.is_enabled(*rule) {
             continue;
         }
         if suppressions.suppresses_code(rule.code()) {

@@ -32,6 +32,9 @@ pub struct ScanStats {
     pub clean_files: usize,
     pub total_findings: usize,
     pub breakdown: BTreeMap<String, usize>,
+    /// Notes per rule code — information, not findings (e.g. ZR009's
+    /// "unknown grid size"). Only codes with at least one note appear.
+    pub notes: BTreeMap<String, usize>,
 }
 
 /// Compute summary counters from a [`Report`].
@@ -52,6 +55,11 @@ pub fn compute_stats(report: &Report) -> ScanStats {
         files_with_findings.insert(finding.file.as_path());
     }
 
+    let mut notes: BTreeMap<String, usize> = BTreeMap::new();
+    for note in &report.notes {
+        *notes.entry(note.code.to_string()).or_insert(0) += 1;
+    }
+
     let files_scanned = report.files_discovered;
     let files_with_findings_count = files_with_findings.len();
     // `clean_files` is the non-negative difference; clamp at zero in
@@ -65,6 +73,7 @@ pub fn compute_stats(report: &Report) -> ScanStats {
         clean_files,
         total_findings: report.findings.len(),
         breakdown,
+        notes,
     }
 }
 
@@ -109,6 +118,20 @@ pub fn format_stats_text(stats: &ScanStats) -> String {
     let rule_label_width = labels.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
     for (label, count) in labels {
         let _ = writeln!(out, "  {label:<rule_label_width$}  {count}");
+    }
+
+    if !stats.notes.is_empty() {
+        out.push('\n');
+        out.push_str("Notes (not findings; `zorilla overview` lists them):\n");
+        for (code, count) in &stats.notes {
+            let label = match code.as_str() {
+                "ZR009" => "ZR009 costly-grid, unknown grid size:".to_string(),
+                _ => {
+                    format!("{code} {}:", rules::registry::find(code).map_or("unknown", Rule::name))
+                }
+            };
+            let _ = writeln!(out, "  {label}  {count}");
+        }
     }
 
     out
@@ -156,9 +179,37 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_counted_apart_from_findings_and_rendered_only_when_present() {
+        let mut note = finding("ZR009", "tests/test_a.py", 4);
+        note.severity = Severity::Note;
+        let report = Report {
+            findings: vec![finding("ZR001", "tests/test_a.py", 2)],
+            files_discovered: 1,
+            discovered_files: vec![PathBuf::from("tests/test_a.py")],
+            notes: vec![note],
+        };
+        let stats = compute_stats(&report);
+        assert_eq!(stats.total_findings, 1);
+        assert_eq!(stats.breakdown.get("ZR009"), Some(&0));
+        assert_eq!(stats.notes.get("ZR009"), Some(&1));
+        let text = format_stats_text(&stats);
+        assert!(text.contains("Notes (not findings"), "{text}");
+        assert!(text.contains("ZR009 costly-grid, unknown grid size:  1"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&format_stats_json(&stats)).unwrap();
+        assert_eq!(json["notes"]["ZR009"], 1);
+
+        let empty = Report { notes: Vec::new(), ..report };
+        assert!(!format_stats_text(&compute_stats(&empty)).contains("Notes"));
+    }
+
+    #[test]
     fn empty_report_produces_zero_stats_with_every_rule_seeded() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let stats = compute_stats(&report);
         assert_eq!(stats.files_scanned, 0);
         assert_eq!(stats.files_with_findings, 0);
@@ -190,6 +241,7 @@ mod tests {
             ],
             files_discovered: 3,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let stats = compute_stats(&report);
 
@@ -215,6 +267,7 @@ mod tests {
             ],
             files_discovered: 2,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let stats = compute_stats(&report);
         let text = format_stats_text(&stats);
@@ -253,6 +306,7 @@ mod tests {
             findings: vec![finding("ZR001", "tests/test_a.py", 2)],
             files_discovered: 10,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let stats = compute_stats(&report);
         let text = format_stats_text(&stats);
@@ -283,6 +337,7 @@ mod tests {
             ],
             files_discovered: 4,
             discovered_files: Vec::new(),
+            notes: Vec::new(),
         };
         let stats = compute_stats(&report);
         let json = format_stats_json(&stats);

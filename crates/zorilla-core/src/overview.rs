@@ -48,6 +48,10 @@ pub struct OverviewReport {
     pub summary: OverviewSummary,
     pub files: Vec<FileOverview>,
     pub clean_files: Vec<PathBuf>,
+    /// [`Report::notes`]: information, not findings. A file with only
+    /// notes still counts as clean.
+    #[serde(serialize_with = "serialize_notes")]
+    pub notes: Vec<Finding>,
 }
 
 /// Group `report`'s findings by file, returning an [`OverviewReport`].
@@ -103,6 +107,7 @@ pub fn compute_overview(report: &Report) -> OverviewReport {
         },
         files,
         clean_files,
+        notes: report.notes.clone(),
     }
 }
 
@@ -189,6 +194,24 @@ pub fn format_overview_text(overview: &OverviewReport, use_color: bool) -> Strin
         }
     }
 
+    if !overview.notes.is_empty() {
+        out.push('\n');
+        out.push_str("Notes (not findings; `check` does not fail on them):\n");
+        for note in &overview.notes {
+            let name = rules::registry::find(note.code).map_or("unknown", Rule::name);
+            let _ = writeln!(
+                out,
+                "  {}:{}:{}  {} {}  {}",
+                note.file.display(),
+                note.line,
+                note.column,
+                note.code,
+                name,
+                note.message,
+            );
+        }
+    }
+
     if !overview.clean_files.is_empty() {
         out.push('\n');
         let _ = writeln!(out, "{} clean files not shown.", overview.clean_files.len());
@@ -268,6 +291,7 @@ fn render_bullet(severity: Severity, use_color: bool) -> &'static str {
     match severity {
         Severity::Error => BULLET_RED,
         Severity::Warning => BULLET_YELLOW,
+        Severity::Note => BULLET_PLAIN,
     }
 }
 
@@ -290,6 +314,34 @@ where
         })?;
     }
     seq.end()
+}
+
+/// Notes carry their path: they are listed on their own, not per file.
+fn serialize_notes<S>(notes: &[Finding], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq as _;
+    let mut seq = serializer.serialize_seq(Some(notes.len()))?;
+    for n in notes {
+        seq.serialize_element(&NoteOverviewJson {
+            path: &n.file,
+            code: n.code,
+            line: n.line,
+            column: n.column,
+            message: &n.message,
+        })?;
+    }
+    seq.end()
+}
+
+#[derive(Serialize)]
+struct NoteOverviewJson<'a> {
+    path: &'a std::path::Path,
+    code: &'a str,
+    line: usize,
+    column: usize,
+    message: &'a str,
 }
 
 #[derive(Serialize)]
@@ -317,9 +369,37 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_listed_apart_and_leave_the_file_clean() {
+        let mut note = finding("ZR009", "tests/test_a.py", 4, 1);
+        note.severity = Severity::Note;
+        note.message = "unknown grid size: x".into();
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 1,
+            discovered_files: vec![PathBuf::from("tests/test_a.py")],
+            notes: vec![note],
+        };
+        let overview = compute_overview(&report);
+        assert_eq!(overview.clean_files, vec![PathBuf::from("tests/test_a.py")]);
+        let text = format_overview_text(&overview, false);
+        assert!(
+            text.contains("  tests/test_a.py:4:1  ZR009 costly-grid  unknown grid size: x"),
+            "{text}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&format_overview_json(&overview)).unwrap();
+        assert_eq!(json["notes"][0]["path"], "tests/test_a.py");
+        assert_eq!(json["notes"][0]["line"], 4);
+    }
+
+    #[test]
     fn compute_overview_on_empty_report_produces_empty_files_and_clean_files() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let overview = compute_overview(&report);
         assert_eq!(overview.summary.files_scanned, 0);
         assert_eq!(overview.summary.files_with_findings, 0);
@@ -351,6 +431,7 @@ mod tests {
                 PathBuf::from("test_b.py"),
                 PathBuf::from("test_c.py"),
             ],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let paths: Vec<_> = overview.files.iter().map(|f| f.path.display().to_string()).collect();
@@ -372,6 +453,7 @@ mod tests {
             ],
             files_discovered: 1,
             discovered_files: vec![PathBuf::from("test_a.py")],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let locs: Vec<(usize, usize)> =
@@ -394,6 +476,7 @@ mod tests {
                 PathBuf::from("tests/test_clean_x.py"),
                 PathBuf::from("tests/test_clean_y.py"),
             ],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         assert_eq!(overview.summary.files_scanned, 4);
@@ -408,6 +491,7 @@ mod tests {
             findings: vec![finding("ZR001", "tests/test_a.py", 12, 5)],
             files_discovered: 1,
             discovered_files: vec![PathBuf::from("tests/test_a.py")],
+            notes: Vec::new(),
         };
         let text = format_overview_text(&compute_overview(&report), false);
         assert!(
@@ -422,6 +506,7 @@ mod tests {
             findings: Vec::new(),
             files_discovered: 1,
             discovered_files: vec![PathBuf::from("tests/test_clean.py")],
+            notes: Vec::new(),
         };
         let text = format_overview_text(&compute_overview(&report), false);
         assert!(
@@ -439,6 +524,7 @@ mod tests {
                 PathBuf::from("tests/test_a.py"),
                 PathBuf::from("tests/test_clean.py"),
             ],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let text = format_overview_text(&overview, false);
@@ -478,6 +564,7 @@ mod tests {
             findings: vec![finding("ZR001", "tests/test_a.py", 1, 1)],
             files_discovered: 1,
             discovered_files: vec![PathBuf::from("tests/test_a.py")],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let text = format_overview_text(&overview, true);
@@ -502,6 +589,7 @@ mod tests {
             }],
             files_discovered: 1,
             discovered_files: vec![PathBuf::from("tests/test_err.py")],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let text = format_overview_text(&overview, true);
@@ -522,6 +610,7 @@ mod tests {
                 PathBuf::from("tests/test_b.py"),
                 PathBuf::from("tests/test_clean.py"),
             ],
+            notes: Vec::new(),
         };
         let overview = compute_overview(&report);
         let json = format_overview_json(&overview);
@@ -557,8 +646,12 @@ mod tests {
 
     #[test]
     fn format_overview_text_empty_has_no_bullets_and_no_footer() {
-        let report =
-            Report { findings: Vec::new(), files_discovered: 0, discovered_files: Vec::new() };
+        let report = Report {
+            findings: Vec::new(),
+            files_discovered: 0,
+            discovered_files: Vec::new(),
+            notes: Vec::new(),
+        };
         let overview = compute_overview(&report);
         let text = format_overview_text(&overview, false);
         // No bullet character on a clean run.

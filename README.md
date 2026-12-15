@@ -8,7 +8,7 @@ behind.
 
 📖 **[Documentation](https://mojzis.github.io/zorilla/)** · part of **[aesop](https://mojzis.github.io/aesop/)**, a small menagerie of tools for agentic Python
 
-> **Status:** v0.1 ready. Ships eight rules (ZR001–ZR008), inline and
+> **Status:** v0.1 ready. Ships nine rules (ZR001–ZR009, ZR009 off by default), inline and
 > file-level suppression comments, `text` / `json` / `sarif` output
 > formats, a `list-rules` / `explain` pair, and a pre-commit hook.
 
@@ -52,6 +52,7 @@ Exit codes: `0` clean, `1` findings reported, `2` error.
 | ZR006  | patch-stack             | Too many stacked `@patch` / `@mock.patch` decorators     |
 | ZR007  | empty-test              | Test body is empty (`pass`, `...`, docstring-only)       |
 | ZR008  | context-patch-stack     | Too many `with patch(...)` context managers in one test   |
+| ZR009  | costly-grid             | Large `parametrize` grid over a costly fixture (off by default) |
 
 Long-form docs (motivation, positive/negative examples, config knobs,
 suppression syntax) live under [`docs/src/rules/`](./docs/src/rules/). You can
@@ -160,6 +161,7 @@ Breakdown by rule:
   ZR006 patch-stack:             0
   ZR007 empty-test:              0
   ZR008 context-patch-stack:     0
+  ZR009 costly-grid:             0
 ```
 
 Add `--format json` to emit a parseable summary (flat counters plus a
@@ -238,6 +240,7 @@ ZR005 mystery-guest             on
 ZR006 patch-stack               on
 ZR007 empty-test                on
 ZR008 context-patch-stack       on
+ZR009 costly-grid               off
 ```
 
 ```

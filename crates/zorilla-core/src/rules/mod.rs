@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use crate::pytest_fixtures::FixtureIndex;
 use crate::report::Finding;
 use crate::suppress::Suppressions;
 
@@ -19,6 +20,7 @@ pub mod zr005_mystery_guest;
 pub mod zr006_patch_stack;
 pub mod zr007_empty_test;
 pub mod zr008_context_patch_stack;
+pub mod zr009_costly_grid;
 
 pub use crate::config::RuleConfig;
 pub use crate::report::Severity;
@@ -34,6 +36,9 @@ pub struct Context<'a> {
     pub tree: &'a tree_sitter::Tree,
     pub config: &'a RuleConfig,
     pub suppressions: &'a Suppressions,
+    /// The run's `conftest.py` fixture layers, when an enabled rule asked
+    /// for them via [`Rule::needs_fixture_index`]; `None` otherwise.
+    pub fixtures: Option<&'a FixtureIndex>,
 }
 
 /// A single rule.
@@ -50,6 +55,20 @@ pub trait Rule: Sync {
     /// Whether the rule is on when the user writes no per-rule config.
     fn default_enabled(&self) -> bool {
         true
+    }
+
+    /// Does this rule need the project-wide [`FixtureIndex`] under
+    /// `config`? The engine builds the index (a pre-pass over every
+    /// applicable `conftest.py`) only when some enabled rule says yes.
+    fn needs_fixture_index(&self, _config: &RuleConfig) -> bool {
+        false
+    }
+
+    /// What this rule's [`Severity::Note`] results mean, for the `stats`
+    /// notes section (e.g. `"unknown grid size"`). `None` for rules that
+    /// emit no notes.
+    fn note_label(&self) -> Option<&'static str> {
+        None
     }
 
     /// Long-form markdown documentation for this rule — the body shown

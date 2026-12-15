@@ -6,17 +6,15 @@ changing one changes what zorilla reports everywhere, so change it deliberately.
 **Suppression.** Directives are `# zorilla:` comments. Text after the directive
 is your reason and is ignored by the parser, so always write one.
 
-- `# zorilla: ignore -- <reason>` drops every finding **on that same line**. A
-  comment inside a bracketed multi-line statement covers every line of that
-  statement, so the directive `ruff format` moves to a `)` line still holds.
-  A directive on the line above a statement does not reach it.
+- `# zorilla: ignore -- <reason>` drops every finding **on that same line**,
+  not the next. Inside a bracketed multi-line statement it covers every line of
+  that statement, so a directive `ruff format` moves to a `)` line still holds.
 - `# zorilla: ignore[ZR001, ZR003] -- <reason>` drops only the listed codes on
   that line. Prefer it; a bare `ignore` also hides the next rule to fire there.
 - `# zorilla: ignore-file -- <reason>` drops everything in the file, from
   anywhere in it. `# zorilla: ignore-file[ZR005]` narrows it to the listed codes.
-- Codes are case-insensitive. An unrecognised directive is an ordinary comment,
-  so check it against `zorilla list-rules`. Only real comments count:
-  `# zorilla: ignore` inside a string or docstring is not a directive.
+- Codes are case-insensitive; check them against `zorilla list-rules`. Only real
+  comments count, not `# zorilla: ignore` inside a string or docstring.
 
 **Scope.** `include` and `exclude` decide which files are read at all. Both
 *replace* the defaults rather than extending them, so list every pattern you
@@ -31,7 +29,7 @@ include = ["tests/**/*.py", "**/test_*.py", "**/*_test.py", "**/conftest.py"]
 exclude = ["**/fixtures/**"]
 ```
 
-**Per-rule knobs.** Every rule takes `enabled = false`; five take more.
+**Per-rule knobs.** Every rule takes `enabled`; six take more. ZR009 ships off.
 
 | Key | Default | Change it when |
 |---|---|---|
@@ -42,6 +40,8 @@ exclude = ["**/fixtures/**"]
 | `ZR005.extra_client_receivers` | `[]` | a test-client fixture named `viewer` has its routes flagged |
 | `ZR006.max_patches` | `3` | stacked `@patch` decorators are irreducible in this suite |
 | `ZR008.max_patches` | `3` | the same, for `with patch(...)` context managers |
+| `ZR009.costly_fixtures` | `[]` | you turn ZR009 on: name fixtures whose setup is costly per case (`seeded_db`) |
+| `ZR009.max_costly_cases` | `8` | a grid over a costly fixture is irreducible in this suite |
 
 ```toml
 [tool.zorilla.rules.ZR004]

@@ -170,6 +170,7 @@ mod tests {
             tree: &tree,
             config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR006_PATCH_STACK.check(&ctx, &mut out);

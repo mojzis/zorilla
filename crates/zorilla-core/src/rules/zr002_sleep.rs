@@ -130,6 +130,7 @@ mod tests {
             tree: &tree,
             config: &config,
             suppressions: &suppressions,
+            fixtures: None,
         };
         let mut out = Vec::new();
         ZR002_SLEEP.check(&ctx, &mut out);
