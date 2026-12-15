@@ -69,6 +69,10 @@ impl Rule for CostlyGridRule {
         false
     }
 
+    fn note_label(&self) -> Option<&'static str> {
+        Some("unknown grid size")
+    }
+
     fn needs_fixture_index(&self, config: &RuleConfig) -> bool {
         !config.zr009.costly_fixtures.is_empty()
     }
@@ -224,6 +228,15 @@ impl<'t> TestShape<'t> {
             cases = cases.saturating_mul((*rows)?);
         }
         for located in graph.closure(&self.requests) {
+            // A dispatching fixture's `params=` already counts one case
+            // per alternative. If an alternative fans out further, the
+            // total is a sum, not a product: leave it unknown.
+            let alternatives: Vec<String> = located.def.dispatch.clone();
+            if !alternatives.is_empty()
+                && graph.closure(&alternatives).iter().any(|l| l.def.params != FixtureParams::None)
+            {
+                return None;
+            }
             if self.parametrized.contains(&located.def.name) {
                 continue;
             }
@@ -357,7 +370,26 @@ impl<'a> Graph<'a, '_> {
         Step { name, def }
     }
 
+    /// Everything `step` may request: its fixed dependencies and its
+    /// `getfixturevalue(request.param)` alternatives.
     fn deps(&self, step: Step<'a, '_>) -> Vec<Step<'a, 'a>> {
+        let Some(located) = step.def else {
+            return Vec::new();
+        };
+        let mut out = self.fixed_deps(step);
+        out.extend(
+            located
+                .def
+                .dispatch
+                .iter()
+                .filter(|d| !self.overridden.contains(d.as_str()))
+                .map(|d| self.resolve(d.as_str(), Some(located))),
+        );
+        out
+    }
+
+    /// The dependencies `step` requests in every case.
+    fn fixed_deps(&self, step: Step<'a, '_>) -> Vec<Step<'a, 'a>> {
         let Some(located) = step.def else {
             return Vec::new();
         };
@@ -370,7 +402,10 @@ impl<'a> Graph<'a, '_> {
             .collect()
     }
 
-    /// Every defined fixture reachable from `requests`, each once.
+    /// Every defined fixture reachable from `requests` through fixed
+    /// dependencies, each once. `getfixturevalue(request.param)`
+    /// alternatives are left out: each case gets only one of them, so
+    /// their `params=` do not multiply (see [`TestShape::grid_cases`]).
     fn closure(&self, requests: &[String]) -> Vec<Located<'a>> {
         let mut seen: HashSet<(usize, &str)> = HashSet::new();
         let mut out = Vec::new();
@@ -384,7 +419,7 @@ impl<'a> Graph<'a, '_> {
                 continue;
             }
             out.push(located);
-            queue.extend(self.deps(step));
+            queue.extend(self.fixed_deps(step));
         }
         out
     }
@@ -1030,6 +1065,34 @@ def test_store(store, a, b):
         let out = run(literal, &["pg"]);
         assert_eq!(notes(&out).len(), 1, "{out:?}");
         assert!(out[0].message.contains("reach costly fixture pg via store"));
+    }
+
+    #[test]
+    fn parametrized_dispatch_alternatives_make_the_count_unknown() {
+        // memory gives 1 case, redis 2: the total is 3, a sum the rule
+        // does not compute, so it notes the grid instead of counting 4.
+        let src = "\
+import pytest
+
+@pytest.fixture
+def memory_backend():
+    yield 1
+
+@pytest.fixture(params=[\"6\", \"7\"])
+def redis_backend(request):
+    yield 1
+
+@pytest.fixture(params=[\"memory_backend\", \"redis_backend\"])
+def backend(request):
+    return request.getfixturevalue(request.param)
+
+@pytest.mark.parametrize(\"a\", [1, 2, 3, 4, 5])
+def test_channels(backend, a):
+    pass
+";
+        let out = run(src, &["redis_backend"]);
+        assert!(findings(&out).is_empty(), "{out:?}");
+        assert_eq!(notes(&out).len(), 1);
     }
 
     #[test]

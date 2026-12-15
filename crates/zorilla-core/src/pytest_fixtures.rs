@@ -96,8 +96,12 @@ pub struct FixtureDef {
     pub name: String,
     /// Its `scope=`.
     pub scope: FixtureScope,
-    /// The fixtures it requests through its parameters, in order.
+    /// The fixtures it always requests: its parameters, in order, then
+    /// literal `request.getfixturevalue("name")` calls.
     pub deps: Vec<String>,
+    /// Alternatives from `request.getfixturevalue(request.param)`: each
+    /// case requests exactly one of these, chosen by `params=`.
+    pub dispatch: Vec<String>,
     /// `autouse=True`.
     pub autouse: bool,
     /// Its `params=`.
@@ -169,6 +173,7 @@ fn read_fixture(
         name: func_name.to_string(),
         scope: FixtureScope::Function,
         deps: parameter_names(func, source, true),
+        dispatch: Vec::new(),
         autouse: false,
         params: FixtureParams::None,
         line: func.start_position().row + 1,
@@ -194,11 +199,13 @@ fn read_fixture(
             _ => {}
         }
     }
-    for dep in getfixturevalue_deps(func, source, params_node) {
+    let (literal, dispatch) = getfixturevalue_deps(func, source, params_node);
+    for dep in literal {
         if !def.deps.contains(&dep) {
             def.deps.push(dep);
         }
     }
+    def.dispatch = dispatch;
     def
 }
 
@@ -209,26 +216,42 @@ fn read_fixture(
 /// idiom `getfixturevalue(request.param)` requests every string in the
 /// fixture's literal `params=[...]` (plain strings or the first argument
 /// of `pytest.param("name", ...)`): each case gets one of them.
-fn getfixturevalue_deps(func: Node<'_>, source: &str, params: Option<Node<'_>>) -> Vec<String> {
+///
+/// Returns `(literal, dispatch)`. Nested functions, lambdas and classes
+/// in the body are not entered: their calls may never run.
+fn getfixturevalue_deps(
+    func: Node<'_>,
+    source: &str,
+    params: Option<Node<'_>>,
+) -> (Vec<String>, Vec<String>) {
     let Some(body) = func.child_by_field_name("body") else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut out = Vec::new();
-    let _ = crate::ast::walk_descendants::<()>(body, |node| {
-        if node.kind() == "call"
-            && crate::ast::call_final_name(node, source) == Some("getfixturevalue")
-        {
-            if let Some(arg) = call_positional_args(node).first().copied() {
-                if let Some(name) = string_literal(arg, source) {
-                    out.push(name.to_string());
-                } else if is_request_param(arg, source) {
-                    out.extend(params.map(|p| param_names(p, source)).unwrap_or_default());
+    let mut literal = Vec::new();
+    let mut dispatch = Vec::new();
+    let _ = crate::ast::walk_descendants_pruned::<()>(
+        body,
+        |n| !matches!(n.kind(), "function_definition" | "lambda" | "class_definition"),
+        |node| {
+            if node.kind() == "call"
+                && crate::ast::call_final_name(node, source) == Some("getfixturevalue")
+            {
+                if let Some(arg) = call_positional_args(node).first().copied() {
+                    if let Some(name) = string_literal(arg, source) {
+                        literal.push(name.to_string());
+                    } else if is_request_param(arg, source) {
+                        for name in params.map(|p| param_names(p, source)).unwrap_or_default() {
+                            if !dispatch.contains(&name) {
+                                dispatch.push(name);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        std::ops::ControlFlow::Continue(())
-    });
-    out
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    (literal, dispatch)
 }
 
 /// `request.param`?
@@ -398,12 +421,22 @@ pub fn literal_len(node: Node<'_>, source: &str, consts: &ModuleConstants) -> Op
         "list_comprehension" | "generator_expression" => {
             let mut cursor = node.walk();
             let mut n: u64 = 1;
+            // Loop targets bound by earlier clauses: an inner iterable
+            // that mentions one depends on the outer element, and a
+            // module constant of the same name must not stand in for it.
+            let mut targets: HashSet<&str> = HashSet::new();
             for clause in node.named_children(&mut cursor) {
                 match clause.kind() {
                     "if_clause" => return None,
                     "for_in_clause" => {
                         let iterable = clause.child_by_field_name("right")?;
+                        if mentions_any(iterable, source, &targets) {
+                            return None;
+                        }
                         n = n.checked_mul(literal_len(iterable, source, consts)?)?;
+                        if let Some(left) = clause.child_by_field_name("left") {
+                            collect_identifiers(left, source, &mut targets);
+                        }
                     }
                     _ => {}
                 }
@@ -413,6 +446,23 @@ pub fn literal_len(node: Node<'_>, source: &str, consts: &ModuleConstants) -> Op
         "call" => call_len(node, source, consts),
         _ => None,
     }
+}
+
+fn collect_identifiers<'a>(node: Node<'_>, source: &'a str, out: &mut HashSet<&'a str>) {
+    let _ = crate::ast::walk_descendants::<()>(node, |n| {
+        if n.kind() == "identifier" {
+            if let Ok(text) = n.utf8_text(source.as_bytes()) {
+                out.insert(text);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+}
+
+fn mentions_any(node: Node<'_>, source: &str, names: &HashSet<&str>) -> bool {
+    let mut found = HashSet::new();
+    collect_identifiers(node, source, &mut found);
+    found.iter().any(|n| names.contains(n))
 }
 
 fn call_len(call: Node<'_>, source: &str, consts: &ModuleConstants) -> Option<u64> {
@@ -758,11 +808,33 @@ def store(request):
 @pytest.fixture
 def other(request):
     return request.getfixturevalue(request.param)
+
+@pytest.fixture
+def nested(request):
+    def later():
+        return request.getfixturevalue(\"pg\")
+    return later
 ",
         );
-        assert_eq!(l.get("backend").unwrap().deps, vec!["request", "tmp_path", "memory", "redis"]);
+        let backend = l.get("backend").unwrap();
+        assert_eq!(backend.deps, vec!["request", "tmp_path"]);
+        assert_eq!(backend.dispatch, vec!["memory", "redis"]);
         assert_eq!(l.get("store").unwrap().deps, vec!["request", "pg"]);
-        assert_eq!(l.get("other").unwrap().deps, vec!["request"], "no params, nothing to follow");
+        let other = l.get("other").unwrap();
+        assert!(other.dispatch.is_empty(), "no params, nothing to follow");
+        assert_eq!(other.deps, vec!["request"]);
+        let nested = l.get("nested").unwrap();
+        assert_eq!(nested.deps, vec!["request"], "calls in a nested def may never run");
+    }
+
+    #[test]
+    fn comprehension_over_an_outer_loop_variable_is_not_counted() {
+        let src = "x = [1, 2, 3]\nA = [[1], [2]]\nB = [y for x in A for y in x]\n\
+                   C = [(a, b) for a in A for b in x]\n";
+        let tree = parse(src).unwrap();
+        let c = ModuleConstants::from_module(tree.root_node(), src);
+        assert_eq!(c.get("B"), None, "inner iterable is the outer loop variable");
+        assert_eq!(c.get("C"), Some(6), "an unrelated module constant still counts");
     }
 
     #[test]

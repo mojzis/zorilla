@@ -64,6 +64,13 @@ pub trait Rule: Sync {
         false
     }
 
+    /// What this rule's [`Severity::Note`] results mean, for the `stats`
+    /// notes section (e.g. `"unknown grid size"`). `None` for rules that
+    /// emit no notes.
+    fn note_label(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Long-form markdown documentation for this rule — the body shown
     /// by `zorilla explain <code>`. Each rule embeds its own
     /// `docs/src/rules/ZR00N.md` via `include_str!` so the binary stays
