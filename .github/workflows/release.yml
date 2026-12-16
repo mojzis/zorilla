@@ -15,7 +15,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          # Intel runner building one universal2 wheel (arm64 + x86_64): the
+          # Apple-silicon runner pool went unassigned for 15 min on several
+          # release runs, and Apple-silicon Macs run the arm64 slice natively.
+          - os: macos-15-intel
+            target: universal2-apple-darwin
 
     steps:
       - uses: actions/checkout@v7
@@ -23,8 +30,20 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
+          target: ${{ matrix.target }}
           args: --release --strip
           manylinux: 2_28
+
+      - name: Check both macOS slices are in the wheel
+        if: matrix.target == 'universal2-apple-darwin'
+        run: |
+          cd target/wheels
+          unzip -o -q ./*.whl -d unpacked
+          bin=$(find unpacked -path '*.data/scripts/*' -type f | head -1)
+          archs=$(lipo -archs "$bin")
+          echo "$bin: $archs"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
+          "$bin" --version
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
