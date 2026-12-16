@@ -339,7 +339,8 @@ impl Receivers<'_> {
 /// Does `object` name a TestClient-style receiver? Accepts either a bare
 /// identifier or an `attribute` of the form `self.<receiver>`. A bare
 /// identifier also matches a parameter of the enclosing test annotated
-/// with a test-client type.
+/// with a test-client type, and a call constructing one in place
+/// (`TestClient(app)`).
 fn matches_receiver(object: Node<'_>, source: &str, receivers: &Receivers<'_>) -> bool {
     match object.kind() {
         "identifier" => {
@@ -371,6 +372,10 @@ fn matches_receiver(object: Node<'_>, source: &str, receivers: &Receivers<'_>) -
             };
             receivers.is_receiver_name(name)
         }
+        // `TestClient(app)` — a client constructed in place.
+        "call" => {
+            object.child_by_field_name("function").is_some_and(|func| is_client_type(func, source))
+        }
         _ => false,
     }
 }
@@ -399,18 +404,24 @@ fn client_typed_params<'a>(test_fn: Node<'_>, source: &'a str) -> Vec<&'a str> {
                 return None;
             }
             let annotation = param.child_by_field_name("type")?.named_child(0)?;
-            let type_name = match annotation.kind() {
-                "identifier" => annotation,
-                "attribute" => annotation.child_by_field_name("attribute")?,
-                _ => return None,
-            };
-            let type_name = type_name.utf8_text(source.as_bytes()).ok()?;
-            CLIENT_TYPE_NAMES
-                .contains(&type_name)
+            is_client_type(annotation, source)
                 .then(|| name.utf8_text(source.as_bytes()).ok())
                 .flatten()
         })
         .collect()
+}
+
+/// Is `node` (`TestClient` or `httpx.AsyncClient`) a name whose final
+/// identifier is in [`CLIENT_TYPE_NAMES`]?
+fn is_client_type(node: Node<'_>, source: &str) -> bool {
+    let type_name = match node.kind() {
+        "identifier" => Some(node),
+        "attribute" => node.child_by_field_name("attribute"),
+        _ => None,
+    };
+    type_name
+        .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+        .is_some_and(|name| CLIENT_TYPE_NAMES.contains(&name))
 }
 
 /// Extract the *content* of a tree-sitter `string` node — the text inside
@@ -458,16 +469,14 @@ fn strip_quotes(raw: &str) -> &str {
 /// Does `literal` (string content, no surrounding quotes) look like a
 /// mystery-guest external resource per the rule's criteria?
 fn is_mystery_guest(literal: &str) -> bool {
-    // SQL comments are written `/* ... */` — they begin with a `/` so
-    // they would otherwise satisfy the absolute-Unix-path branch below.
-    // A literal starting with `/*` is overwhelmingly a SQL or C-style
-    // comment fragment, not an absolute path, so we skip it. parlint's
-    // one ZR005 false-positive on a SQL audit query is this case.
-    if literal.starts_with("/*") {
-        return false;
-    }
-    if literal.starts_with('/') {
-        return true;
+    // An absolute path needs a path character after the slash: `/>`
+    // (markup), a bare `/` or `//` (separators), `/ ` and `/* ... */`
+    // (a SQL comment, parlint's one false positive) name no file.
+    if let Some(rest) = literal.strip_prefix('/') {
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '~'));
     }
     if let Some(rest) = literal.strip_prefix("http://").or_else(|| literal.strip_prefix("https://"))
     {
@@ -1387,6 +1396,60 @@ class TestAdmin:
     }
 
     #[test]
+    fn does_not_fire_on_slash_literals_that_are_not_paths() {
+        // #54: markup and separators start with `/` but name no file:
+        // `/>` closes an XML tag, `/` and `//` split strings, `/ ` is
+        // an operator in a formula.
+        let src = "\
+def test_split():
+    svg = \"<rect/><path/>\"
+    a, b = svg.split(\"/>\", 1)
+    parts = \"a/b\".split(\"/\")
+    c = \"x//y\".split(\"//\")
+    expr = \"/ 2\"
+    assert a and b and parts and c and expr
+";
+        assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn fires_on_absolute_paths_after_slash_tightening() {
+        // A path character after the leading slash still marks a path.
+        let src = "\
+def test_reads():
+    a = open(\"/etc/hosts\")
+    b = open(\"/.config\")
+    c = open(\"/_data\")
+    d = open(\"/~user\")
+    assert a and b and c and d
+";
+        assert_eq!(run(src).len(), 4);
+    }
+
+    #[test]
+    fn does_not_fire_on_route_of_inline_test_client_constructor() {
+        // #54: `TestClient(app).get(...)` — the receiver is a client
+        // constructed in place, not a named variable.
+        let src = "\
+def test_render(app):
+    resp = TestClient(app).get(\"/bubbles/render\", params={})
+    other = httpx.AsyncClient(app=app).post(\"/x\")
+    assert resp.ok and other
+";
+        assert!(run(src).is_empty());
+    }
+
+    #[test]
+    fn fires_on_route_of_non_client_constructor_call() {
+        let src = "\
+def test_reads():
+    data = Storage(root).get(\"/etc/hosts\")
+    assert data
+";
+        assert_eq!(run(src).len(), 1);
+    }
+
+    #[test]
     fn does_not_fire_on_sql_comment_literal() {
         // `/* ... */` is a SQL / C-style comment. parlint had one ZR005
         // hit on a SQL audit query — silence it.
@@ -2006,7 +2069,7 @@ def test_literal_error_context():
         // `viewer` is neither built in nor `_client`-suffixed.
         let src = "\
 def test_bundle_list_is_served(viewer):
-    assert viewer.get(\"/\").status_code == 200
+    assert viewer.get(\"/bundles\").status_code == 200
 ";
         assert_eq!(run(src).len(), 1);
     }
@@ -2084,11 +2147,11 @@ def test_reads(store: Storage):
     fn client_annotation_does_not_leak_into_another_test() {
         let src = "\
 def test_one(viewer: TestClient):
-    assert viewer.get(\"/\").ok
+    assert viewer.get(\"/bundles\").ok
 
 
 def test_two(viewer):
-    assert viewer.get(\"/\").ok
+    assert viewer.get(\"/bundles\").ok
 ";
         let out = run(src);
         assert_eq!(out.len(), 1);
