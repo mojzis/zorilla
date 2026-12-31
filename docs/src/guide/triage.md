@@ -14,8 +14,8 @@ holding; the order is roughly cheapest fix first.
    test *is* the assertion because it raises on failure, say so with
    `pytest.raises`; if not raising is the whole contract, say that with
    `with does_not_raise():` (`from contextlib import nullcontext as
-   does_not_raise`), never `assert True`; if it is a project-local assertion
-   helper, register its name in `ZR003.extra_helpers` rather than editing the test.
+   does_not_raise`), never `assert True`; if it asserts through a helper imported
+   from another file, add that name to `ZR003.extra_helpers`, not an assert here.
 3. ZR002 sleep-in-test: wait on the condition the test is actually waiting for,
    or inject a fake clock. A sleep is flake, wasted wall-clock, or both.
 4. ZR001 conditional-test-logic: a branch means the test does not know what it
