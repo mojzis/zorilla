@@ -33,7 +33,7 @@ exclude = ["**/fixtures/**"]
 
 | Key | Default | Change it when |
 |---|---|---|
-| `ZR003.extra_helpers` | `[]` | a project-local assertion helper reads as no assertion |
+| `ZR003.extra_helpers` | `[]` | an assertion helper imported from another file reads as no assertion |
 | `ZR004.max_asserts` | `4` | multi-subject asserts are the convention here and drown the rest |
 | `ZR005.allowed_prefixes` | `[]` | a literal path or URL is genuinely local and safe |
 | `ZR005.extra_pure_callees` | `[]` | a project-local parser never opens the literal it gets |

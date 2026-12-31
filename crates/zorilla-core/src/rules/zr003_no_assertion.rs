@@ -28,7 +28,12 @@
 //!   contract explicitly. `nullcontext` propagates exceptions, so the
 //!   test still fails when the operation raises. A bare
 //!   `with nullcontext():` states nothing and does not count: intent is
-//!   never guessed from a name or a comment.
+//!   never guessed from a name or a comment;
+//! - a call to a helper defined in the same file whose own body would
+//!   satisfy one of the checks above (see [`FileHelpers`]). One level
+//!   deep only, and never across files: production functions also use
+//!   `assert` for internal checks, so an imported name counts only when
+//!   it is listed in `extra_helpers`.
 //!
 //! The walk descends into nested inline helpers — if the test calls a
 //! nested `def` that contains an assert, the test counts as asserting.
@@ -73,7 +78,15 @@
 //!         boom()
 //! ```
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use tree_sitter::Node;
+
 use crate::ast::{self, has_any_assert, iter_test_functions};
+use crate::pytest_fixtures::parameter_names;
 use crate::report::{Finding, Severity};
 use crate::rules::{Context, Rule};
 
@@ -101,6 +114,9 @@ impl Rule for NoAssertionRule {
 
     fn check(&self, ctx: &Context<'_>, out: &mut Vec<Finding>) {
         let helpers = &ctx.config.zr003.helpers;
+        // Built on the first test without a direct assertion; most files
+        // never need it.
+        let file_helpers = OnceCell::new();
         for test_fn in iter_test_functions(ctx.tree, ctx.source) {
             let Some(body) = test_fn.child_by_field_name("body") else {
                 continue;
@@ -121,7 +137,11 @@ impl Rule for NoAssertionRule {
             if ast::test_has_runtime_skip_call(test_fn, ctx.source) {
                 continue;
             }
-            if !has_any_assert(body, ctx.source, helpers) {
+            let asserts = has_any_assert(body, ctx.source, helpers)
+                || file_helpers
+                    .get_or_init(|| FileHelpers::new(ctx.tree.root_node(), ctx.source, helpers))
+                    .any_asserting_call(test_fn, body);
+            if !asserts {
                 let start = test_fn.start_position();
                 out.push(Finding {
                     code: self.code(),
@@ -132,6 +152,181 @@ impl Rule for NoAssertionRule {
                     severity: Severity::Warning,
                 });
             }
+        }
+    }
+}
+
+/// Functions and classes by name.
+type Definitions<'a> = HashMap<&'a str, Node<'a>>;
+
+/// The functions and classes a file defines at module level, for deciding
+/// whether a test asserts through a helper in its own file.
+struct FileHelpers<'a> {
+    source: &'a str,
+    /// Names that count as assertion helpers wherever they are defined.
+    known: &'a HashSet<String>,
+    module: Definitions<'a>,
+    /// Members of each class looked at so far, by class node id. Every
+    /// `self.x()` in every method asks, so rebuilding is quadratic.
+    members: RefCell<HashMap<usize, Rc<Definitions<'a>>>>,
+}
+
+impl<'a> FileHelpers<'a> {
+    fn new(module: Node<'a>, source: &'a str, known: &'a HashSet<String>) -> Self {
+        Self {
+            source,
+            known,
+            module: scope_definitions(module, source),
+            members: RefCell::default(),
+        }
+    }
+
+    /// Does `body`, the body of `test_fn`, call a same-file helper that
+    /// itself asserts?
+    fn any_asserting_call(&self, test_fn: Node<'a>, body: Node<'a>) -> bool {
+        let class = ast::enclosing_class(test_fn);
+        let local = self.local_names(test_fn, body);
+        ast::walk_descendants(body, |node| {
+            let asserts = node.kind() == "call"
+                && self
+                    .resolve(node, class, &local)
+                    .and_then(|helper| helper.child_by_field_name("body"))
+                    .is_some_and(|b| has_any_assert(b, self.source, self.known));
+            if asserts {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    /// Names the test binds itself, which hide module-level definitions:
+    /// parameters (a fixture's *return value*, not the fixture function),
+    /// assignment, loop and `as` targets, and nested definitions. The
+    /// asserts of a nested `def` were already found in the test body.
+    fn local_names(&self, test_fn: Node<'a>, body: Node<'a>) -> HashSet<String> {
+        let mut out: HashSet<String> =
+            parameter_names(test_fn, self.source, false).into_iter().collect();
+        out.extend(scope_definitions(body, self.source).into_keys().map(str::to_string));
+        let _ = ast::walk_descendants::<()>(body, |node| {
+            let target = match node.kind() {
+                "assignment" | "for_statement" => node.child_by_field_name("left"),
+                "as_pattern_target" => node.named_child(0),
+                _ => None,
+            };
+            if let Some(target) = target {
+                let mut cursor = target.walk();
+                let names = std::iter::once(target).chain(
+                    target
+                        .named_children(&mut cursor)
+                        .filter(|_| matches!(target.kind(), "pattern_list" | "tuple_pattern")),
+                );
+                out.extend(
+                    names
+                        .filter(|n| n.kind() == "identifier")
+                        .filter_map(|n| n.utf8_text(self.source.as_bytes()).ok())
+                        .map(str::to_string),
+                );
+            }
+            ControlFlow::Continue(())
+        });
+        out
+    }
+
+    /// The same-file function that `call` targets: `helper(...)`,
+    /// `self.helper(...)` / `cls.helper(...)`, or `ClassName.helper(...)`.
+    fn resolve(
+        &self,
+        call: Node<'a>,
+        class: Option<Node<'a>>,
+        local: &HashSet<String>,
+    ) -> Option<Node<'a>> {
+        let target = ast::chain_segments(call.child_by_field_name("function")?, self.source)?;
+        let definition = match target[..] {
+            [name] if !local.contains(name) => self.module.get(name).copied(),
+            ["self" | "cls", method] => self.method(class?, method),
+            [owner, method] if !local.contains(owner) => {
+                self.method(self.module.get(owner).copied()?, method)
+            }
+            _ => None,
+        }?;
+        (definition.kind() == "function_definition").then_some(definition)
+    }
+
+    fn members_of(&self, class: Node<'a>) -> Rc<Definitions<'a>> {
+        let mut members = self.members.borrow_mut();
+        let entry = members.entry(class.id()).or_insert_with(|| {
+            let body = class.child_by_field_name("body");
+            Rc::new(body.map(|b| scope_definitions(b, self.source)).unwrap_or_default())
+        });
+        Rc::clone(entry)
+    }
+
+    /// `name` as defined by `class` or, failing that, by its nearest base
+    /// class in this file.
+    fn method(&self, class: Node<'a>, name: &str) -> Option<Node<'a>> {
+        let mut seen = HashSet::new();
+        let mut pending = vec![class];
+        while let Some(class) = pending.pop() {
+            if class.kind() != "class_definition" || !seen.insert(class.id()) {
+                continue;
+            }
+            if let Some(found) = self.members_of(class).get(name) {
+                return Some(*found);
+            }
+            if let Some(bases) = class.child_by_field_name("superclasses") {
+                let mut cursor = bases.walk();
+                let first = pending.len();
+                pending.extend(bases.named_children(&mut cursor).filter_map(|base| {
+                    // `Base[int]` names `Base`.
+                    let base = base.child_by_field_name("value").unwrap_or(base);
+                    self.module.get(base.utf8_text(self.source.as_bytes()).ok()?).copied()
+                }));
+                // Popped from the end, so the leftmost base goes last.
+                pending[first..].reverse();
+            }
+        }
+        None
+    }
+}
+
+/// The functions and classes defined directly in `scope` (a module or a
+/// block), by name. Looks through decorators and compound statements such
+/// as `if`, but not into nested function or class bodies. When a name is
+/// defined twice the later definition wins; imports are not considered.
+fn scope_definitions<'a>(scope: Node<'a>, source: &'a str) -> Definitions<'a> {
+    let mut out = HashMap::new();
+    collect_definitions(scope, source, &mut out);
+    out
+}
+
+fn collect_definitions<'a>(node: Node<'a>, source: &'a str, out: &mut Definitions<'a>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "function_definition" | "class_definition" => {
+                let name = child.child_by_field_name("name");
+                if let Some(name) = name.and_then(|n| n.utf8_text(source.as_bytes()).ok()) {
+                    out.insert(name, child);
+                }
+            }
+            "decorated_definition"
+            | "block"
+            | "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "try_statement"
+            | "except_clause"
+            | "finally_clause"
+            | "with_statement"
+            | "for_statement"
+            | "while_statement"
+            | "match_statement"
+            | "case_clause" => {
+                collect_definitions(child, source, out);
+            }
+            _ => {}
         }
     }
 }
@@ -506,5 +701,298 @@ def test_closing_an_already_closed_stream_is_safe():
         let out = run(src);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].line, 1);
+    }
+
+    /// Lines of the ZR003 findings in `src`.
+    fn lines(src: &str) -> Vec<usize> {
+        run(src).iter().map(|f| f.line).collect()
+    }
+
+    #[test]
+    fn same_file_helper_with_an_assert_counts() {
+        // Issue #79: the helper may be defined before or after the test.
+        let src = "\
+def _check_total(result, expected):
+    assert result == expected
+
+def test_before():
+    _check_total(1 + 1, 2)
+
+def test_after():
+    check_raises(int)
+
+def check_raises(op):
+    with pytest.raises(TypeError):
+        op()
+";
+        assert_eq!(lines(src), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn async_decorated_and_conditionally_defined_helpers_count() {
+        let src = "\
+@retry(3)
+async def check_a(x):
+    assert x
+
+if FAST:
+    def check_b(x):
+        assert x
+
+async def test_a():
+    await check_a(1)
+
+def test_b():
+    check_b(1)
+";
+        assert_eq!(lines(src), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn same_file_helper_without_an_assert_still_fires() {
+        let src = "\
+def _run(x):
+    do(x)
+
+def test_run():
+    _run(1)
+";
+        assert_eq!(lines(src), vec![4]);
+    }
+
+    #[test]
+    fn same_file_helpers_are_followed_one_level_only() {
+        let src = "\
+def _inner(x):
+    assert x
+
+def _outer(x):
+    _inner(x)
+
+def test_two_levels():
+    _outer(1)
+";
+        assert_eq!(lines(src), vec![7]);
+    }
+
+    #[test]
+    fn imported_or_merely_referenced_helpers_still_fire() {
+        let src = "\
+from tests.helpers import check_expression
+
+def _check(x):
+    assert x
+
+def test_imported():
+    check_expression(1 + 1, 2)
+
+def test_reference_only():
+    register(_check)
+
+def test_other_receiver():
+    client._check(1)
+";
+        assert_eq!(lines(src), vec![6, 9, 12]);
+    }
+
+    #[test]
+    fn helpers_nested_in_another_scope_are_not_reachable() {
+        let src = "\
+def factory():
+    def check(x):
+        assert x
+
+class Other:
+    def verify(self, x):
+        assert x
+
+class TestX:
+    def test_bare_names(self):
+        check(1)
+        verify(1)
+
+    def test_other_class(self):
+        self.verify(1)
+";
+        assert_eq!(lines(src), vec![10, 14]);
+    }
+
+    #[test]
+    fn a_later_definition_replaces_an_earlier_one() {
+        let src = "\
+def check(x):
+    assert x
+
+def check(x):
+    do(x)
+
+def test_x():
+    check(1)
+";
+        assert_eq!(lines(src), vec![7]);
+    }
+
+    #[test]
+    fn a_helper_defined_inside_the_test_shadows_the_module_one() {
+        let src = "\
+def check(x):
+    assert x
+
+def test_x():
+    def check(x):
+        do(x)
+    check(1)
+";
+        assert_eq!(lines(src), vec![4]);
+    }
+
+    #[test]
+    fn helper_methods_of_the_tests_own_class_count() {
+        let src = "\
+class TestX:
+    def _check(self, x):
+        assert x
+
+    @staticmethod
+    def check_static(x):
+        assert x
+
+    def _run(self):
+        do()
+
+    def test_self(self):
+        self._check(1)
+
+    def test_by_class_name(self):
+        TestX.check_static(1)
+
+    def test_no_assert(self):
+        self._run()
+";
+        assert_eq!(lines(src), vec![18]);
+    }
+
+    #[test]
+    fn helper_methods_inherited_from_a_same_file_base_count() {
+        // `Loop` inherits from itself through `Base`: lookup must end.
+        let src = "\
+class Base(Loop):
+    def _check(self, x):
+        assert x
+
+class Loop(Base):
+    pass
+
+class TestInherits(Loop):
+    def test_ok(self):
+        self._check(1)
+
+    def test_missing(self):
+        self._nope(1)
+
+class TestOverrides(Base):
+    def _check(self, x):
+        do(x)
+
+    def test_overridden(self):
+        self._check(1)
+";
+        assert_eq!(lines(src), vec![12, 19]);
+    }
+
+    #[test]
+    fn parameters_and_local_names_shadow_module_helpers() {
+        // None of these calls reaches `load` itself: a fixture parameter is
+        // the fixture's return value, the rest are rebound in the test.
+        let src = "\
+@pytest.fixture
+def load():
+    db = connect()
+    assert db.ready
+    return db.add
+
+def test_parameter(load):
+    load(1)
+
+def test_assignment():
+    load = make()
+    load(1)
+
+def test_unpacking():
+    load, other = make()
+    load(1)
+
+def test_loop():
+    for load in loaders:
+        load(1)
+
+def test_as_target():
+    with make() as load:
+        load(1)
+";
+        assert_eq!(lines(src), vec![7, 10, 14, 18, 22]);
+    }
+
+    #[test]
+    fn a_local_class_shadows_the_module_one() {
+        let src = "\
+class Checker:
+    def check(x):
+        assert x
+
+def test_module_class():
+    Checker.check(1)
+
+def test_local_class():
+    class Checker:
+        def check(x):
+            do(x)
+    Checker.check(1)
+";
+        assert_eq!(lines(src), vec![8]);
+    }
+
+    #[test]
+    fn cls_calls_and_extra_helpers_inside_a_helper_count() {
+        let src = "\
+class TestX:
+    @classmethod
+    def _check(cls, x):
+        verify(x)
+
+    @classmethod
+    def test_x(cls):
+        cls._check(1)
+";
+        assert_eq!(lines(src), vec![7]);
+        let mut cfg = Config::default().rule_config();
+        cfg.zr003.helpers.insert("verify".to_string());
+        assert!(run_with(src, &cfg).is_empty());
+    }
+
+    #[test]
+    fn the_leftmost_same_file_base_wins() {
+        let src = "\
+class A:
+    def _check(self, x):
+        assert x
+
+class B:
+    def _check(self, x):
+        do(x)
+
+class TestAB(A, B):
+    def test_ab(self):
+        self._check(1)
+
+class TestBA(B, A):
+    def test_ba(self):
+        self._check(1)
+
+class TestGeneric(A[int]):
+    def test_generic(self):
+        self._check(1)
+";
+        assert_eq!(lines(src), vec![14]);
     }
 }
